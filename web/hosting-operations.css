@@ -1,0 +1,24 @@
+.hosting-operations { background: #fff; color: #172c49; border: 1px solid #e1e6ed; border-radius: 5px; padding: 24px; margin-block: 16px; min-width: 0; overflow-wrap: anywhere; }
+.hosting-operations h2 { font-size: 23px; margin: 0 0 12px; }
+.hosting-operations h3 { font-size: 18px; margin-block: 24px 12px; }
+.hosting-operations .ops-muted { color: #52647d; line-height: 1.8; }
+.hosting-operations .ops-error { color: #a82b30; }
+.hosting-operations .ops-status { color: #176648; }
+.hosting-operations .ops-status:empty, .hosting-operations .ops-error:empty { display: none; }
+.hosting-operations .ops-toolbar, .hosting-operations .ops-fields { display: flex; gap: 16px; flex-wrap: wrap; align-items: end; margin-block: 20px; }
+.hosting-operations label { display: flex; flex-direction: column; gap: 8px; font-size: 14px; min-width: 0; max-width: 100%; }
+.hosting-operations select, .hosting-operations input { font: inherit; border: 1px solid #b6c2d2; padding: 9px 12px; border-radius: 4px; max-width: 100%; background: #fff; color: #172c49; box-sizing: border-box; }
+.hosting-operations button { font: inherit; background: #fff; color: #0645aa; border: 1px solid #164c9a; padding: 8px 14px; border-radius: 4px; cursor: pointer; }
+.hosting-operations button:hover { background: #edf4ff; }
+.hosting-operations button:disabled { opacity: .5; cursor: wait; }
+.hosting-operations :focus-visible { outline: 3px solid #ff9653; outline-offset: 2px; }
+.hosting-operations .ops-table-wrap { max-width: 100%; overflow-x: auto; }
+.hosting-operations table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.hosting-operations th, .hosting-operations td { padding: 13px 12px; border-bottom: 1px solid #e1e6ed; text-align: start; vertical-align: middle; }
+.hosting-operations th { background: #f5f7fa; color: #324d70; white-space: nowrap; }
+.hosting-operations .ops-confirm { border-inline-start: 3px solid #be6816; background: #fff9f0; padding: 12px 18px; margin-block: 16px; }
+@media (max-width: 700px) {
+  .hosting-operations { padding: 16px 12px; }
+  .hosting-operations .ops-toolbar, .hosting-operations .ops-fields { flex-direction: column; align-items: stretch; }
+  .hosting-operations table { min-width: 580px; }
+}

@@ -1,0 +1,39 @@
+{
+  "integrity": "ok",
+  "archives": [
+    {
+      "id": "ab8351a299fe14d070aa4303",
+      "account_id": "9aad3d169cd89ff0381b639a",
+      "status": "verified",
+      "note": "must remain despite retention=1"
+    },
+    {
+      "id": "53b5c6e566562ccc2497db05",
+      "account_id": "9aad3d169cd89ff0381b639a",
+      "status": "verified",
+      "note": "scheduled"
+    }
+  ],
+  "jobs": [
+    {
+      "account_id": "9aad3d169cd89ff0381b639a",
+      "actor": "104b6628f752c0eb64e96b9d",
+      "state": "succeeded",
+      "attempts": 1
+    }
+  ],
+  "schedules": [
+    {
+      "account_id": "9aad3d169cd89ff0381b639a",
+      "next_run_at": 1795887630,
+      "last_backup_id": "53b5c6e566562ccc2497db05"
+    },
+    {
+      "account_id": "54980ac9d2327f2b795f9ef4",
+      "next_run_at": 1795800868,
+      "last_backup_id": null
+    }
+  ],
+  "prune_audit_count": 0,
+  "zip_files": 2
+}

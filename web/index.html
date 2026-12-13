@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Vpanel — Tools</title>
+    <link rel="stylesheet" href="/assets/style.css" />
+    <link rel="stylesheet" href="/assets/consoles.css" />
+    <link rel="stylesheet" href="/assets/reference-layout.css" />
+    <link rel="stylesheet" href="/assets/vpanel-jupiter.css" />
+    <link rel="stylesheet" href="/assets/hosting-operations.css" />
+    <script defer src="/assets/hosting-operations.js"></script>
+    <script defer src="/assets/file-editor.js"></script>
+    <script defer src="/assets/app.js"></script>
+    <script defer src="/assets/hosting-controls.js"></script>
+    <script defer src="/assets/whm-cpanel-pro.js"></script>
+    <script defer src="/assets/consoles.js"></script>
+  </head>
+  <body data-console="vpanel">
+    <section id="login-screen" class="login-screen" hidden>
+      <div class="login-intro">
+        <span class="brand-symbol">V</span>
+        <h1>Vpanel<br />Hosting Control Panel</h1>
+        <p>Manage your domains, email accounts, files, databases, SSL certificates, and backups.</p>
+        <span class="intro-line"></span>
+        <small>Vpanel · Jupiter Workspace · Port 8766</small>
+      </div>
+      <form id="login-form" class="login-card">
+        <span class="eyebrow">VPANEL · HOSTING ACCOUNT</span>
+        <h2>Log in to Vpanel</h2>
+        <label>Username
+          <input type="text" name="username" autocomplete="username" placeholder="username" required />
+        </label>
+        <label>Password
+          <input type="password" name="password" autocomplete="current-password" required />
+        </label>
+        <button class="primary">Log in <span>→</span></button>
+        <p id="login-error" class="error" role="alert"></p>
+        <p class="muted">Log in using your Vpanel account username and password.</p>
+      </form>
+      <form id="mfa-login-form" class="login-card" hidden>
+        <span class="eyebrow">VPANEL · SECURITY</span>
+        <h2>Two-Factor Authentication</h2>
+        <p>Enter your authenticator app code or one of your recovery codes.</p>
+        <label>Security Code
+          <input name="code" type="text" dir="ltr" autocomplete="one-time-code" minlength="6" maxlength="80" required />
+        </label>
+        <button class="primary" type="submit">Verify &amp; Log in</button>
+        <p id="mfa-login-error" class="error" role="alert"></p>
+        <button id="cancel-mfa-login" class="secondary" type="button">Back to Password</button>
+      </form>
+    </section>
+
+    <div id="application" hidden>
+      <aside class="sidebar">
+        <a class="brand" href="#tools">
+          <span class="brand-symbol">V</span>
+          <div><b id="console-brand">Vpanel</b><small id="console-subtitle">Hosting Workspace</small></div>
+        </a>
+        <div class="workspace" hidden>
+          <span class="online-dot"></span>
+          <div><b>Local Workspace</b><small>VPANEL</small></div>
+        </div>
+        <div class="console-switch" hidden>
+          <button id="switch-vhm" type="button">VHM</button>
+          <button id="switch-vpanel" type="button" class="chosen">Vpanel</button>
+        </div>
+        <nav id="console-nav"><small id="account-count" hidden>0</small></nav>
+        <div class="sidebar-footer">
+          <span class="online-dot"></span>Vpanel <b id="version">0.5.0</b>
+        </div>
+      </aside>
+
+      <div class="shell">
+        <header>
+          <div class="breadcrumb">
+            Vpanel <span>/</span> <b id="page-label">Tools</b>
+          </div>
+          <div class="header-actions">
+            <div class="jp-top-search">
+              <input id="tool-search" type="search" placeholder="Search Tools (/)" autocomplete="off" />
+              <span class="jp-top-search-ico">⌕</span>
+            </div>
+            <span id="console-badge" class="console-badge">Vpanel</span>
+            <span id="email-label"></span>
+            <button id="logout" class="subtle" title="Log out">Log out ↗</button>
+          </div>
+        </header>
+        <main>
+          <div class="page-heading">
+            <div>
+              <span class="eyebrow" id="page-eyebrow">VPANEL</span>
+              <h1 id="page-title">Tools</h1>
+              <p id="page-description"></p>
+            </div>
+            <button id="refresh" class="secondary">↻ Refresh</button>
+          </div>
+          <div id="notice" class="notice" hidden role="status"></div>
+          <div id="page-content"></div>
+          <footer>
+            <span class="jp-footer-brand">Vpanel</span>
+            <span>Jupiter Hosting Control Panel · Port 8766</span>
+          </footer>
+        </main>
+      </div>
+    </div>
+
+    <dialog id="modal">
+      <form method="dialog" id="modal-form">
+        <header>
+          <h3 id="modal-title"></h3>
+          <button type="button" id="close-modal">×</button>
+        </header>
+        <div id="modal-fields"></div>
+        <p id="modal-error" class="error" role="alert"></p>
+        <footer>
+          <button type="button" class="secondary" id="cancel-modal">Cancel</button>
+          <button class="primary" id="modal-submit">Save</button>
+        </footer>
+      </form>
+    </dialog>
+  </body>
+</html>

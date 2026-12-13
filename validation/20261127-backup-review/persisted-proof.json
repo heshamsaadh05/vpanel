@@ -1,0 +1,30 @@
+{
+  "integrity": "ok",
+  "jobs": [
+    {
+      "id": "74bba4a9d0f725f6e2c27ada",
+      "state": "succeeded",
+      "attempts": 1,
+      "max_attempts": 1
+    },
+    {
+      "id": "fa6b5296cb1684d4a4a14542",
+      "state": "queued",
+      "attempts": 1,
+      "max_attempts": 2
+    }
+  ],
+  "archives": 1,
+  "recovery_audit": [
+    {
+      "action": "backup.recovery_checkpoint_completed",
+      "target": "74bba4a9d0f725f6e2c27ada"
+    },
+    {
+      "action": "backup.recovery_retry_approved",
+      "target": "fa6b5296cb1684d4a4a14542"
+    }
+  ],
+  "zip_files": 2,
+  "orphan_sha256": "e400a526cc90bbb0302fded4c3d3eddd8890e6fc4d9d568380399b8d70bb4212"
+}

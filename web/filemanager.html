@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Vpanel · File Manager — مدير الملفات</title>
+    <link rel="stylesheet" href="/assets/filemanager.css" />
+    <script defer src="/assets/filemanager.js"></script>
+  </head>
+  <body>
+    <div id="fm-unauth" class="fm-unauth" hidden>
+      <div class="fm-unauth-card">
+        <h2>يلزم تسجيل الدخول أولًا</h2>
+        <p>افتح لوحة VHM / Vpanel وسجّل الدخول ثم أعد فتح مدير الملفات.</p>
+        <a href="/" class="fm-btn primary">الذهاب لتسجيل الدخول</a>
+      </div>
+    </div>
+
+    <div id="fm-app" class="fm-app" hidden>
+      <!-- Top Vpanel Navy Header -->
+      <header class="fm-header">
+        <div class="fm-brand">
+          <span class="fm-logo">VP</span>
+          <div class="fm-brand-text">
+            <strong>File Manager</strong>
+            <small id="fm-account-label">مدير الملفات</small>
+          </div>
+          <select id="fm-account-select" class="fm-account-select" aria-label="حساب الاستضافة"></select>
+        </div>
+        <form id="fm-search-form" class="fm-search-bar">
+          <span class="fm-search-label">Search</span>
+          <select id="fm-search-scope" aria-label="نطاق البحث">
+            <option value="all">All Your Files (كل الملفات)</option>
+            <option value="current">Current Directory (المجلد الحالي)</option>
+          </select>
+          <span class="fm-search-label">for</span>
+          <input id="fm-search-input" type="search" placeholder="اسم الملف أو المجلد..." autocomplete="off" />
+          <button type="submit" class="fm-btn primary">Go</button>
+          <button type="button" id="fm-settings-btn" class="fm-btn dark">⚙ Settings</button>
+        </form>
+      </header>
+
+      <!-- Row 1: Primary Vpanel File Manager Action Bar -->
+      <div id="fm-primary-bar" class="fm-action-bar" role="toolbar" aria-label="شريط أوامر الملفات">
+        <button type="button" class="fm-tool-btn" data-act="new-file">+ File <small>ملف</small></button>
+        <button type="button" class="fm-tool-btn" data-act="new-folder">+ Folder <small>مجلد</small></button>
+        <span class="fm-sep"></span>
+        <button type="button" class="fm-tool-btn" data-act="copy" disabled>❐ Copy <small>نسخ</small></button>
+        <button type="button" class="fm-tool-btn" data-act="move" disabled>✥ Move <small>نقل</small></button>
+        <button type="button" class="fm-tool-btn" data-act="upload">⇪ Upload <small>رفع</small></button>
+        <button type="button" class="fm-tool-btn" data-act="download" disabled>⇩ Download <small>تنزيل</small></button>
+        <span class="fm-sep"></span>
+        <button type="button" class="fm-tool-btn" data-act="delete" disabled>✖ Delete <small>حذف</small></button>
+        <button type="button" class="fm-tool-btn" data-act="restore" disabled>↺ Restore <small>استعادة</small></button>
+        <button type="button" class="fm-tool-btn" data-act="rename" disabled>✎ Rename <small>تسمية</small></button>
+        <span class="fm-sep"></span>
+        <button type="button" class="fm-tool-btn" data-act="edit" disabled>⌨ Edit <small>تحرير</small></button>
+        <button type="button" class="fm-tool-btn" data-act="html-edit" disabled>▤ HTML Editor <small>مرئي</small></button>
+        <button type="button" class="fm-tool-btn" data-act="permissions" disabled>🔑 Permissions <small>صلاحيات</small></button>
+        <button type="button" class="fm-tool-btn" data-act="view" disabled>👁 View <small>معاينة</small></button>
+        <span class="fm-sep"></span>
+        <button type="button" class="fm-tool-btn" data-act="extract" disabled>⇶ Extract <small>استخراج</small></button>
+        <button type="button" class="fm-tool-btn" data-act="compress" disabled>🗜 Compress <small>ضغط</small></button>
+      </div>
+
+      <div id="fm-notice" class="fm-notice" hidden role="status"></div>
+
+      <!-- 2-Pane Split Workspace -->
+      <div class="fm-workspace">
+        <!-- Directory Tree Pane -->
+        <aside class="fm-sidebar">
+          <form id="fm-path-form" class="fm-path-go">
+            <button type="button" id="fm-home-icon-btn" class="fm-icon-btn" title="Home">🏠</button>
+            <input id="fm-path-input" type="text" dir="ltr" value="/" aria-label="المسار الحالي" />
+            <button type="submit" class="fm-btn">Go</button>
+          </form>
+          <button type="button" id="fm-collapse-all" class="fm-collapse-btn">Collapse All / طي الكل</button>
+          <div id="fm-tree" class="fm-tree" role="tree"></div>
+        </aside>
+
+        <!-- Main File Listing Pane -->
+        <section class="fm-main">
+          <!-- Row 2: Secondary Navigation Bar -->
+          <div class="fm-nav-bar">
+            <button type="button" id="nav-home" class="fm-nav-btn">🏠 Home</button>
+            <button type="button" id="nav-up" class="fm-nav-btn">↑ Up One Level</button>
+            <button type="button" id="nav-back" class="fm-nav-btn" disabled>← Back</button>
+            <button type="button" id="nav-forward" class="fm-nav-btn" disabled>→ Forward</button>
+            <button type="button" id="nav-reload" class="fm-nav-btn">↻ Reload</button>
+            <span class="fm-sep"></span>
+            <button type="button" id="nav-select-all" class="fm-nav-btn">☑ Select All</button>
+            <button type="button" id="nav-unselect-all" class="fm-nav-btn">☐ Unselect All</button>
+            <span class="fm-sep"></span>
+            <button type="button" id="nav-view-trash" class="fm-nav-btn">🗑 View Trash</button>
+            <button type="button" id="nav-empty-trash" class="fm-nav-btn">✕ Empty Trash</button>
+            <span id="fm-status-count" class="fm-status-count"></span>
+          </div>
+
+          <!-- Table -->
+          <div id="fm-table-wrap" class="fm-table-wrap">
+            <table class="fm-table">
+              <thead>
+                <tr>
+                  <th>Name <small>الاسم</small></th>
+                  <th>Size <small>الحجم</small></th>
+                  <th>Last Modified <small>آخر تعديل</small></th>
+                  <th>Type <small>النوع</small></th>
+                  <th>Permissions <small>الصلاحيات</small></th>
+                </tr>
+              </thead>
+              <tbody id="fm-tbody"></tbody>
+            </table>
+            <div id="fm-empty" class="fm-empty" hidden>This directory is empty. / هذا المجلد فارغ.</div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Context Menu -->
+    <div id="fm-context" class="fm-context" hidden role="menu"></div>
+
+    <!-- Generic Modal -->
+    <dialog id="fm-modal" class="fm-modal">
+      <form id="fm-modal-form">
+        <div class="fm-modal-head">
+          <h3 id="fm-modal-title"></h3>
+          <button type="button" id="fm-modal-close" class="fm-icon-btn">×</button>
+        </div>
+        <div id="fm-modal-body" class="fm-modal-body"></div>
+        <p id="fm-modal-err" class="fm-modal-err"></p>
+        <div class="fm-modal-foot">
+          <button type="button" id="fm-modal-cancel" class="fm-btn">إلغاء</button>
+          <button type="submit" id="fm-modal-submit" class="fm-btn primary">تنفيذ</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Full-Screen Code & HTML Editor Dialog -->
+    <dialog id="fm-editor-dialog" class="fm-editor-dialog">
+      <div class="fm-editor-shell">
+        <div class="fm-editor-head">
+          <div>
+            <strong id="fm-editor-path" dir="ltr"></strong>
+            <small id="fm-editor-rev" dir="ltr"></small>
+          </div>
+          <div class="fm-editor-actions">
+            <button type="button" id="fm-editor-history-btn" class="fm-btn">الإصدارات السابقة</button>
+            <button type="button" id="fm-editor-save" class="fm-btn primary">Save Changes / حفظ</button>
+            <button type="button" id="fm-editor-close" class="fm-btn">Close / إغلاق</button>
+          </div>
+        </div>
+        <div id="fm-editor-split" class="fm-editor-split">
+          <textarea id="fm-editor-textarea" dir="ltr" spellcheck="false"></textarea>
+          <iframe id="fm-html-preview" class="fm-html-preview" sandbox="" hidden title="معاينة HTML"></iframe>
+        </div>
+        <div id="fm-editor-history" class="fm-editor-history" hidden></div>
+      </div>
+    </dialog>
+  </body>
+</html>

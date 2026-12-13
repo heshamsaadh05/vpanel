@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>VHM — WebHost Manager</title>
+    <link rel="stylesheet" href="/assets/vhm.css" />
+    <link rel="stylesheet" href="/assets/hosting-operations.css" />
+    <script defer src="/assets/hosting-operations.js"></script>
+    <script defer src="/assets/vhm.js"></script>
+  </head>
+  <body>
+    <!-- VHM Login Gate -->
+    <section id="vhm-login-screen" class="vhm-login-screen" hidden>
+      <div class="vhm-login-box">
+        <div class="vhm-login-brand">
+          <span class="vhm-brand-mark">VHM</span>
+          <small>WebHost Manager · Server Administration</small>
+        </div>
+        <form id="vhm-login-form" class="vhm-login-form">
+          <label>Username
+            <input type="text" name="username" autocomplete="username" placeholder="root" required />
+          </label>
+          <label>Password
+            <input type="password" name="password" autocomplete="current-password" required />
+          </label>
+          <button type="submit" class="vhm-btn-primary vhm-btn-full">Log in to VHM</button>
+          <p id="vhm-login-error" class="vhm-error" role="alert"></p>
+        </form>
+        <form id="vhm-mfa-form" class="vhm-login-form" hidden>
+          <h3>Two-Factor Authentication</h3>
+          <p class="vhm-muted">Enter your authenticator code or a recovery code.</p>
+          <label>Security Code
+            <input type="text" name="code" autocomplete="one-time-code" required />
+          </label>
+          <button type="submit" class="vhm-btn-primary vhm-btn-full">Verify &amp; Log in</button>
+          <p id="vhm-mfa-error" class="vhm-error" role="alert"></p>
+          <button type="button" id="vhm-mfa-back" class="vhm-btn-secondary vhm-btn-full">Back to Password</button>
+        </form>
+        <div class="vhm-login-foot">
+          <span>VHM Port 8767 · Server Root Login</span>
+          <a class="vhm-vpanel-url" href="http://127.0.0.1:8766" target="_blank" rel="noopener">Open Vpanel (:8766) ↗</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main VHM Application Shell -->
+    <div id="vhm-app" class="vhm-app" hidden>
+      <!-- Top Header Bar -->
+      <header class="vhm-topbar">
+        <div class="vhm-topbar-brand" id="vhm-home-brand" title="VHM Home">
+          <span class="vhm-logo-text">VHM</span>
+        </div>
+        <div class="vhm-topbar-meta">
+          <div class="vhm-meta-item">
+            <span>USER</span>
+            <strong id="vhm-meta-user">root</strong>
+          </div>
+          <div class="vhm-meta-item">
+            <span>HOSTNAME</span>
+            <strong id="vhm-meta-host">server1.madar.local</strong>
+          </div>
+          <div class="vhm-meta-item">
+            <span>OS</span>
+            <strong id="vhm-meta-os">Linux · Madar Core</strong>
+          </div>
+          <div class="vhm-meta-item">
+            <span>LOAD AVERAGES</span>
+            <strong id="vhm-meta-load">0.12 0.16 0.14</strong>
+          </div>
+        </div>
+        <div class="vhm-topbar-right">
+          <div class="vhm-top-search-wrap">
+            <input id="vhm-top-search" type="search" placeholder="Search for Tools and Accounts (/)" autocomplete="off" />
+            <span class="vhm-search-ico">⌕</span>
+          </div>
+          <button type="button" id="vhm-bell-btn" class="vhm-icon-circle" title="Recent Audit & Alerts">🔔</button>
+          <button type="button" id="vhm-logout-btn" class="vhm-icon-circle" title="Log Out">⎋</button>
+        </div>
+      </header>
+
+      <!-- Body: Fixed Navy Sidebar + Main Content -->
+      <div class="vhm-body">
+        <aside class="vhm-sidebar">
+          <div class="vhm-sidebar-controls">
+            <button type="button" id="vhm-expand-all" class="vhm-side-ctrl">^ Expand</button>
+            <button type="button" id="vhm-collapse-all" class="vhm-side-ctrl">v Collapse</button>
+          </div>
+          <div class="vhm-side-search-wrap">
+            <input id="vhm-side-search" type="search" placeholder="Search Tools (Ctrl+/)" autocomplete="off" />
+          </div>
+          <nav id="vhm-nav-tree" class="vhm-nav-tree" aria-label="VHM Navigation"></nav>
+        </aside>
+
+        <main class="vhm-main">
+          <div id="vhm-notice" class="vhm-notice" hidden role="status"></div>
+          <div id="vhm-content" class="vhm-content"></div>
+          <footer class="vhm-footer">
+            <div class="vhm-footer-brand">
+              <strong>VHM</strong> <span id="vhm-footer-ver">0.5.0</span>
+            </div>
+            <div class="vhm-footer-links">
+              <button type="button" class="vhm-foot-link" data-view="home">Home</button>
+              <button type="button" class="vhm-foot-link" data-view="service_status">Service Status</button>
+              <button type="button" class="vhm-foot-link" data-view="audit_log">Audit Log</button>
+              <button type="button" class="vhm-foot-link" data-view="whm_setup">Server Configuration</button>
+              <a class="vhm-foot-link vhm-vpanel-url" href="http://127.0.0.1:8766" target="_blank" rel="noopener">Vpanel (:8766) ↗</a>
+            </div>
+          </footer>
+        </main>
+      </div>
+    </div>
+
+    <dialog id="vhm-modal" class="vhm-modal">
+      <form id="vhm-modal-form" method="dialog">
+        <div class="vhm-modal-head">
+          <h3 id="vhm-modal-title">Action</h3>
+          <button type="button" id="vhm-modal-close" class="vhm-modal-x">×</button>
+        </div>
+        <div id="vhm-modal-fields" class="vhm-modal-body"></div>
+        <div class="vhm-modal-foot">
+          <button type="button" id="vhm-modal-cancel" class="vhm-btn-secondary">Cancel</button>
+          <button type="submit" id="vhm-modal-submit" class="vhm-btn-primary">Save</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

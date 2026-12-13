@@ -1,0 +1,6 @@
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+cryptography>=44
+httpx>=0.28,<1
+pyotp>=2.9,<3
+pymysql>=1.1,<2

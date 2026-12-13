@@ -1,0 +1,8 @@
+{
+  "date": "2026-11-21",
+  "source_name": "SPECIFICATION_AR-895c8944.md.txt",
+  "sha256": "def178498fbfb8bdcc10b959f20a3233573a2cec5266eb9abc0797b5fb2edda2",
+  "catalog_entries": 437,
+  "unique_ids": 437,
+  "scope": "core app migrations 001/002 before Antigravity merge; isolated 003+ modules not reviewed; no live service parity claim"
+}

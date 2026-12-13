@@ -1,0 +1,1746 @@
+"""Full WHM & cPanel control-plane parity endpoints (migration 007_whm_cpanel_parity)."""
+import csv
+import hashlib
+import io
+import ipaddress
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from . import backup_engine, file_history, hosting_controls, jobs_queue, packages_quotas
+from linux_adapters import get_runtime
+
+
+def _live_mariadb_connect(db_name: Optional[str] = None):
+    """Connect to the local Linux MariaDB server via UNIX socket using pymysql."""
+    try:
+        import pymysql
+    except ImportError as exc:
+        raise HTTPException(500, 'pymysql غير مثبت للاتصال الحي بـ MariaDB') from exc
+    sockets = ['/var/lib/mysql/mysql.sock', '/run/mysqld/mysqld.sock', '/tmp/mysql.sock']
+    sock = next((s for s in sockets if os.path.exists(s)), None)
+    kwargs: dict[str, Any] = {'user': 'root', 'charset': 'utf8mb4', 'autocommit': False, 'connect_timeout': 5}
+    if sock:
+        kwargs['unix_socket'] = sock
+    else:
+        kwargs['host'] = '127.0.0.1'
+    if db_name:
+        kwargs['database'] = db_name
+    return pymysql.connect(**kwargs)
+
+
+def _json_safe_cell(val: Any) -> Any:
+    if val is None or isinstance(val, (int, float, bool, str)):
+        return val
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode('utf-8', errors='replace')
+    return str(val)
+
+MIGRATION_VERSION = '007_whm_cpanel_parity'
+IMAGE_EXTS = frozenset({'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico'})
+RUNTIMES = frozenset({'nodejs', 'python', 'ruby'})
+ECOSYSTEMS = frozenset({'php_pear', 'perl', 'rubygems'})
+INDEX_MODES = frozenset({'inherit', 'none', 'standard', 'fancy'})
+
+
+def clock() -> int:
+    return int(time.time())
+
+
+def _hash_secret(secret: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.scrypt(secret.encode('utf-8'), salt=salt.encode('utf-8'), n=16384, r=8, p=1)
+    return f'{salt}:{digest.hex()}'
+
+
+def _audit(connection: sqlite3.Connection, actor: str, action: str, target: str, now: int) -> None:
+    connection.execute(
+        'INSERT INTO audit(actor,action,target,created) VALUES(?,?,?,?)',
+        (str(actor), action, str(target), now),
+    )
+
+
+def migrate(database: Callable[[], Any]) -> None:
+    """Apply migration 007_whm_cpanel_parity idempotently."""
+    with database() as connection:
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS schema_migrations(version TEXT PRIMARY KEY, applied INTEGER NOT NULL)'
+        )
+        if not connection.execute('SELECT 1 FROM schema_migrations WHERE version=?', (MIGRATION_VERSION,)).fetchone():
+            sql = (Path(__file__).parent / 'migrations' / f'{MIGRATION_VERSION}.sql').read_text(encoding='utf-8')
+            for statement in sql.split(';'):
+                if statement.strip():
+                    connection.execute(statement)
+            now = clock()
+            defaults = {
+                'contact_email': 'noc@madar.local',
+                'hostname': 'server1.madar.local',
+                'ns1': 'ns1.madar.local',
+                'ns2': 'ns2.madar.local',
+                'default_php': '8.2',
+                'max_upload_mb': 64,
+                'session_ttl_hours': 8,
+                'backup_retention_days': 7,
+            }
+            for k, v in defaults.items():
+                connection.execute(
+                    'INSERT OR IGNORE INTO whm_settings VALUES(?,?,?)',
+                    (k, json.dumps(v), now),
+                )
+            connection.execute('INSERT INTO schema_migrations VALUES(?,?)', (MIGRATION_VERSION, now))
+
+
+def _authorize(connection: sqlite3.Connection, user: sqlite3.Row, account_id: str, writable: bool = False) -> sqlite3.Row:
+    return hosting_controls._authorize_account(connection, user, account_id, writable=writable)
+
+
+# --- Pydantic Schemas ---
+
+class GitRepoInput(BaseModel):
+    name: str = Field(min_length=2, max_length=64)
+    repo_url: str = Field(min_length=8, max_length=256)
+    branch: str = Field(default='main', min_length=1, max_length=64)
+    deploy_path: str = Field(default='public_html', min_length=1, max_length=160)
+
+
+class DdnsCreateInput(BaseModel):
+    hostname: str = Field(min_length=3, max_length=253)
+
+
+class WordPressInstallInput(BaseModel):
+    domain: str = Field(min_length=3, max_length=253)
+    rel_path: str = Field(default='public_html', min_length=1, max_length=160)
+    site_title: str = Field(default='My WordPress Site', min_length=2, max_length=120)
+    admin_email: str = Field(min_length=5, max_length=254)
+
+
+class WordPressToggleInput(BaseModel):
+    wp_debug: bool = False
+    maintenance_mode: bool = False
+
+
+class SiteBuilderInput(BaseModel):
+    site_title: str = Field(min_length=2, max_length=120)
+    tagline: str = Field(min_length=2, max_length=240)
+    cta_label: str = Field(default='تواصل معنا', min_length=1, max_length=60)
+    accent_color: str = Field(default='#256b79', pattern=r'^#[0-9a-fA-F]{6}$')
+
+
+class MailListInput(BaseModel):
+    list_name: str = Field(min_length=2, max_length=64)
+    domain: str = Field(min_length=3, max_length=253)
+    members: list[str] = Field(default_factory=list, max_length=200)
+
+
+class MailFilterInput(BaseModel):
+    scope: str = Field(default='account', max_length=16)
+    target_email: str = Field(default='', max_length=254)
+    rule_name: str = Field(min_length=2, max_length=80)
+    match_field: str = Field(default='subject', max_length=32)
+    match_op: str = Field(default='contains', max_length=32)
+    match_value: str = Field(min_length=1, max_length=160)
+    action: str = Field(default='discard', max_length=32)
+
+
+class MailImportInput(BaseModel):
+    kind: str = Field(default='accounts', max_length=16)
+    csv_text: str = Field(min_length=3, max_length=32768)
+
+
+class MailPgpInput(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    public_key_armored: str = Field(min_length=20, max_length=8192)
+
+
+class BoxTrapperInput(BaseModel):
+    enabled: bool = False
+    whitelist: list[str] = Field(default_factory=list, max_length=200)
+
+
+class HotlinkInput(BaseModel):
+    enabled: bool = True
+    allowed_domains: list[str] = Field(default_factory=list, max_length=50)
+    extensions: str = Field(default='jpg,jpeg,png,gif,webp,svg', max_length=160)
+    allow_direct: bool = True
+
+
+class WafInput(BaseModel):
+    mode: str = Field(default='on', max_length=16)
+    paranoia_level: int = Field(default=1, ge=1, le=4)
+    disabled_rules: list[str] = Field(default_factory=list, max_length=50)
+
+
+class AppDeployInput(BaseModel):
+    name: str = Field(min_length=2, max_length=64)
+    runtime: str = Field(min_length=2, max_length=16)
+    app_root: str = Field(default='app', min_length=1, max_length=160)
+    startup_file: str = Field(default='app.py', min_length=1, max_length=120)
+    domain: str = Field(min_length=3, max_length=253)
+
+
+class RuntimePackageInput(BaseModel):
+    ecosystem: str = Field(min_length=3, max_length=16)
+    package_name: str = Field(min_length=1, max_length=80)
+    version: str = Field(default='latest', min_length=1, max_length=32)
+
+
+class IndexRuleInput(BaseModel):
+    rel_path: str = Field(default='public_html', min_length=1, max_length=160)
+    index_type: str = Field(default='none', max_length=16)
+
+
+class HandlerInput(BaseModel):
+    extension: str = Field(min_length=2, max_length=16)
+    handler: str = Field(min_length=2, max_length=64)
+
+
+class MimeInput(BaseModel):
+    extension: str = Field(min_length=2, max_length=16)
+    mime_type: str = Field(min_length=3, max_length=96)
+
+
+class SubuserInput(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    email: str = Field(min_length=5, max_length=254)
+    role_label: str = Field(default='developer', max_length=32)
+    services: list[str] = Field(default_factory=lambda: ['files', 'ftp'], max_length=10)
+    password: str = Field(min_length=10, max_length=128, repr=False)
+
+
+class MetricsConfigInput(BaseModel):
+    awstats_enabled: bool = True
+    webalizer_enabled: bool = True
+    analog_enabled: bool = False
+    retention_days: int = Field(default=30, ge=7, le=365)
+
+
+class WhmSettingsInput(BaseModel):
+    contact_email: str = Field(min_length=5, max_length=254)
+    hostname: str = Field(min_length=3, max_length=253)
+    ns1: str = Field(min_length=3, max_length=253)
+    ns2: str = Field(min_length=3, max_length=253)
+    default_php: str = Field(default='8.2', max_length=8)
+    max_upload_mb: int = Field(default=64, ge=8, le=2048)
+    session_ttl_hours: int = Field(default=8, ge=1, le=72)
+    backup_retention_days: int = Field(default=7, ge=1, le=90)
+
+
+class ServerIpInput(BaseModel):
+    ip_address: str = Field(min_length=3, max_length=64)
+    netmask: str = Field(default='255.255.255.0', max_length=32)
+    interface_name: str = Field(default='eth0', max_length=24)
+    kind: str = Field(default='shared', max_length=16)
+    notes: str = Field(default='', max_length=160)
+
+
+class DnsClusterNodeInput(BaseModel):
+    hostname: str = Field(min_length=3, max_length=253)
+    ip_address: str = Field(min_length=3, max_length=64)
+    role: str = Field(default='synchronize', max_length=24)
+
+
+class DbQueryInput(BaseModel):
+    sql: str = Field(min_length=3, max_length=4000)
+
+
+class DbImportInput(BaseModel):
+    sql: str = Field(min_length=3, max_length=200000)
+
+
+class DbTableColumnInput(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    col_type: str = Field(default='TEXT', max_length=32)
+    nullable: bool = True
+    primary_key: bool = False
+    auto_increment: bool = False
+    default_value: str = Field(default='', max_length=120)
+
+
+class DbCreateTableInput(BaseModel):
+    table_name: str = Field(min_length=1, max_length=64)
+    columns: list[DbTableColumnInput] = Field(min_length=1, max_length=40)
+
+
+class DbInsertRowInput(BaseModel):
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class DbTableActionInput(BaseModel):
+    action: str = Field(pattern=r'^(truncate|drop)$')
+
+
+
+class FilePathInput(BaseModel):
+    path: str = Field(min_length=1, max_length=400)
+
+
+class FileRenameInput(BaseModel):
+    old_path: str = Field(min_length=1, max_length=400)
+    new_path: str = Field(min_length=1, max_length=400)
+
+
+def build_router(
+    state: Path,
+    database: Callable[[], Any],
+    identity_fn: Callable[[Request, sqlite3.Connection], tuple[sqlite3.Row, sqlite3.Row]],
+    csrf_fn: Callable[[Request, sqlite3.Row], None],
+    job_worker: Any = None,
+) -> APIRouter:
+    router = APIRouter(tags=['whm-cpanel-pro'])
+
+    # === 1. Files Extras: Git, Images, WebDisk ===
+
+    @router.get('/api/accounts/{account_id}/files-pro')
+    def get_files_pro(request: Request, account_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            account = _authorize(connection, user, account_id)
+            repos = [dict(r) for r in connection.execute(
+                'SELECT * FROM git_repos WHERE account_id=? ORDER BY created DESC', (account_id,)
+            ).fetchall()]
+            home = state / 'homes' / account_id
+            images: list[dict[str, Any]] = []
+            if home.exists() and not home.is_symlink():
+                for path in sorted(home.rglob('*')):
+                    if path.is_file() and not path.is_symlink() and path.suffix.lower() in IMAGE_EXTS:
+                        images.append({
+                            'path': path.relative_to(home).as_posix(),
+                            'bytes': path.stat().st_size,
+                            'ext': path.suffix.lower().lstrip('.'),
+                        })
+                        if len(images) >= 100:
+                            break
+            return {
+                'git_repos': repos,
+                'images': images,
+                'webdisk': {
+                    'endpoint': f'https://{account["domain"]}:2078/',
+                    'local_root': f'homes/{account_id}',
+                    'protocol': 'WebDAV over TLS',
+                },
+            }
+
+    @router.post('/api/accounts/{account_id}/git-repos')
+    def add_git_repo(request: Request, account_id: str, body: GitRepoInput):
+        if not body.repo_url.startswith(('https://', 'http://', 'ssh://')):
+            raise HTTPException(422, 'رابط المستودع يجب أن يبدأ بـ https:// أو ssh://')
+        if not re.fullmatch(r'^[a-zA-Z0-9._/-]{1,64}$', body.branch):
+            raise HTTPException(422, 'اسم الفرع غير صالح')
+        deploy_dir = file_history.safe_target(state, account_id, body.deploy_path)
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            gid = secrets.token_hex(12)
+            deploy_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            connection.execute(
+                'INSERT INTO git_repos VALUES(?,?,?,?,?,?,?,?,?)',
+                (gid, account_id, body.name.strip(), body.repo_url.strip(), body.branch, body.deploy_path, 'HEAD-pending', 'ready', ts),
+            )
+            _audit(connection, user['id'], 'git.repo_add', f'{account_id}:{body.name}', ts)
+            return dict(connection.execute('SELECT * FROM git_repos WHERE id=?', (gid,)).fetchone())
+
+    @router.delete('/api/accounts/{account_id}/git-repos/{repo_id}')
+    def delete_git_repo(request: Request, account_id: str, repo_id: str):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            if not connection.execute('SELECT 1 FROM git_repos WHERE id=? AND account_id=?', (repo_id, account_id)).fetchone():
+                raise HTTPException(404, 'المستودع غير موجود')
+            connection.execute('DELETE FROM git_repos WHERE id=?', (repo_id,))
+            return {'ok': True}
+
+    # === 2. Domains Extras: Dynamic DNS, WordPress Manager, Site Builder ===
+
+    @router.get('/api/accounts/{account_id}/domains-pro')
+    def get_domains_pro(request: Request, account_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            _authorize(connection, user, account_id)
+            ddns = [dict(r) for r in connection.execute(
+                'SELECT id, account_id, hostname, last_ip, last_updated, created FROM ddns_tokens WHERE account_id=? ORDER BY created DESC',
+                (account_id,),
+            ).fetchall()]
+            wp = [dict(r) for r in connection.execute(
+                'SELECT * FROM wordpress_sites WHERE account_id=? ORDER BY updated DESC', (account_id,)
+            ).fetchall()]
+            return {'ddns': ddns, 'wordpress': wp}
+
+    @router.post('/api/accounts/{account_id}/ddns')
+    def create_ddns(request: Request, account_id: str, body: DdnsCreateInput):
+        hostname = hosting_controls._validate_domain(body.hostname)
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            account = _authorize(connection, user, account_id, writable=True)
+            owned = hosting_controls._account_owned_domains(connection, account)
+            if not any(hostname == d or hostname.endswith('.' + d) for d in owned):
+                raise HTTPException(404, 'اسم المضيف خارج نطاقات الحساب')
+            ts = clock()
+            did = secrets.token_hex(12)
+            raw_token = 'ddns_' + secrets.token_urlsafe(24)
+            digest = hashlib.sha256(raw_token.encode()).hexdigest()
+            try:
+                connection.execute(
+                    "INSERT INTO ddns_tokens VALUES(?,?,?,?,'',NULL,?)",
+                    (did, account_id, hostname, digest, ts),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, 'اسم DDNS مسجل بالفعل')
+            _audit(connection, user['id'], 'ddns.create', hostname, ts)
+            row = dict(connection.execute(
+                'SELECT id, account_id, hostname, last_ip, last_updated, created FROM ddns_tokens WHERE id=?', (did,)
+            ).fetchone())
+            row['update_token'] = raw_token
+            row['update_url'] = f'/api/ddns/update?token={raw_token}&ip=203.0.113.10'
+            return row
+
+    @router.post('/api/ddns/update')
+    def trigger_ddns_update(token: str, ip: str):
+        try:
+            clean_ip = str(ipaddress.IPv4Address(ip.strip()))
+        except ValueError as error:
+            raise HTTPException(422, 'عنوان IPv4 غير صالح') from error
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with database() as connection:
+            row = connection.execute('SELECT * FROM ddns_tokens WHERE token_hash=?', (digest,)).fetchone()
+            if row is None:
+                raise HTTPException(401, 'رمز DDNS غير صالح')
+            ts = clock()
+            connection.execute('UPDATE ddns_tokens SET last_ip=?, last_updated=? WHERE id=?', (clean_ip, ts, row['id']))
+            _audit(connection, 'ddns', 'ddns.ip_updated', f'{row["hostname"]}:{clean_ip}', ts)
+            return {'ok': True, 'hostname': row['hostname'], 'ip': clean_ip}
+
+    @router.post('/api/accounts/{account_id}/wordpress')
+    def install_wordpress_scaffold(request: Request, account_id: str, body: WordPressInstallInput):
+        domain = hosting_controls._validate_domain(body.domain)
+        target_dir = file_history.safe_target(state, account_id, body.rel_path)
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            account = _authorize(connection, user, account_id, writable=True)
+            if domain not in hosting_controls._account_owned_domains(connection, account):
+                raise HTTPException(404, 'النطاق غير تابع للحساب')
+            ts = clock()
+            wid = secrets.token_hex(12)
+            target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            cfg_rel = (body.rel_path.rstrip('/') + '/wp-config-madar.php').lstrip('/')
+            cfg_content = (
+                f"<?php\n// Madar WordPress Scaffold for {domain}\n"
+                f"define('WP_SITEURL', 'https://{domain}');\n"
+                f"define('WP_HOME', 'https://{domain}');\n"
+                f"define('WP_DEBUG', false);\n"
+            ).encode('utf-8')
+            file_history.apply_change(
+                state, connection, account_id, cfg_rel, cfg_content,
+                user['id'], expected_revision=None if not file_history.safe_target(state, account_id, cfg_rel).exists() else file_history.digest(file_history.read_bytes(file_history.safe_target(state, account_id, cfg_rel))),
+                action='wordpress_scaffold',
+            )
+            connection.execute(
+                '''
+                INSERT INTO wordpress_sites(id, account_id, domain, rel_path, site_title, admin_email, wp_debug, maintenance_mode, version, updated)
+                VALUES(?,?,?,?,?,?,0,0,'6.7',?)
+                ON CONFLICT(account_id, rel_path) DO UPDATE SET
+                    domain=excluded.domain, site_title=excluded.site_title, admin_email=excluded.admin_email, updated=excluded.updated
+                ''',
+                (wid, account_id, domain, body.rel_path, body.site_title.strip(), body.admin_email.strip(), ts),
+            )
+            _audit(connection, user['id'], 'wordpress.scaffold', f'{account_id}:{domain}', ts)
+            return dict(connection.execute('SELECT * FROM wordpress_sites WHERE account_id=? AND rel_path=?', (account_id, body.rel_path)).fetchone())
+
+    @router.put('/api/accounts/{account_id}/wordpress/{site_id}')
+    def toggle_wordpress_flags(request: Request, account_id: str, site_id: str, body: WordPressToggleInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            row = connection.execute('SELECT * FROM wordpress_sites WHERE id=? AND account_id=?', (site_id, account_id)).fetchone()
+            if row is None:
+                raise HTTPException(404, 'موقع WordPress غير موجود')
+            ts = clock()
+            connection.execute(
+                'UPDATE wordpress_sites SET wp_debug=?, maintenance_mode=?, updated=? WHERE id=?',
+                (1 if body.wp_debug else 0, 1 if body.maintenance_mode else 0, ts, site_id),
+            )
+            _audit(connection, user['id'], 'wordpress.update', f'{row["domain"]}:debug={body.wp_debug}', ts)
+            return dict(connection.execute('SELECT * FROM wordpress_sites WHERE id=?', (site_id,)).fetchone())
+
+    @router.post('/api/accounts/{account_id}/site-builder')
+    def build_static_site(request: Request, account_id: str, body: SiteBuilderInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            account = _authorize(connection, user, account_id, writable=True)
+            pub = file_history.safe_target(state, account_id, 'public_html')
+            pub.mkdir(mode=0o700, parents=True, exist_ok=True)
+            index_target = file_history.safe_target(state, account_id, 'public_html/index.html')
+            existing = file_history.read_bytes(index_target)
+            expected_rev = file_history.digest(existing) if existing is not None else None
+            esc_title = body.site_title.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            esc_tag = body.tagline.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            esc_cta = body.cta_label.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            html = (
+                f'<!doctype html>\n<html lang="ar" dir="rtl"><head><meta charset="utf-8">'
+                f'<title>{esc_title}</title>'
+                f'<style>body{{font-family:sans-serif;margin:0;background:#f7f9fa;color:#1d2f3b}}'
+                f'.hero{{padding:72px 24px;text-align:center;background:{body.accent_color};color:#fff}}'
+                f'.btn{{display:inline-block;margin-top:20px;padding:12px 24px;background:#fff;color:{body.accent_color};border-radius:8px;text-decoration:none;font-weight:bold}}</style>'
+                f'</head><body><section class="hero"><h1>{esc_title}</h1><p>{esc_tag}</p>'
+                f'<a class="btn" href="#contact">{esc_cta}</a></section>'
+                f'<footer style="text-align:center;padding:24px">{account["domain"]}</footer></body></html>\n'
+            ).encode('utf-8')
+            res = file_history.apply_change(
+                state, connection, account_id, 'public_html/index.html', html, user['id'], expected_rev, action='site_builder'
+            )
+            return {'ok': True, 'path': 'public_html/index.html', 'revision': res['revision']}
+
+    # === 3. Databases Pro (phpMyAdmin / Isolated Account SQLite Sandbox) ===
+
+    _IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
+    _ALLOWED_COL_TYPES = frozenset({
+        'INTEGER', 'INT', 'BIGINT', 'SMALLINT', 'TINYINT',
+        'TEXT', 'VARCHAR', 'CHAR', 'REAL', 'FLOAT', 'DOUBLE',
+        'DECIMAL', 'NUMERIC', 'BLOB', 'BOOLEAN', 'DATE', 'DATETIME', 'TIMESTAMP',
+    })
+
+    def _safe_ident(name: str, label: str = 'المعرّف') -> str:
+        clean = name.strip()
+        if not _IDENT_RE.fullmatch(clean):
+            raise HTTPException(422, f'{label} غير صالح: استخدم أحرفًا وأرقامًا وشرطة سفلية فقط')
+        return clean
+
+    def _account_db_file(account_id: str, db_name: str) -> Path:
+        db_dir = state / 'account-dbs' / account_id
+        db_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return db_dir / f'{db_name}.sqlite'
+
+    def _inspect_sqlite_summary(db_file: Path) -> tuple[list[str], int, int]:
+        if not db_file.exists():
+            return [], 0, 0
+        size_bytes = db_file.stat().st_size
+        con = sqlite3.connect(db_file, timeout=10)
+        try:
+            con.execute('PRAGMA trusted_schema=OFF')
+            names = [r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()]
+            total_rows = 0
+            for tname in names:
+                total_rows += con.execute(f'SELECT COUNT(*) FROM "{tname}"').fetchone()[0]
+            return names, total_rows, size_bytes
+        finally:
+            con.close()
+
+    @router.get('/api/accounts/{account_id}/db-studio')
+    def db_studio_inspect(request: Request, account_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            account_row = _authorize(connection, user, account_id)
+            raw_dbs = [dict(r) for r in connection.execute(
+                'SELECT * FROM hosting_databases WHERE account_id=? ORDER BY created DESC', (account_id,)
+            ).fetchall()]
+            tables = [
+                {'table': 'hosting_domains', 'rows': connection.execute('SELECT COUNT(*) FROM hosting_domains WHERE account_id=?', (account_id,)).fetchone()[0]},
+                {'table': 'dns_records', 'rows': connection.execute('SELECT COUNT(*) FROM dns_records WHERE account_id=?', (account_id,)).fetchone()[0]},
+                {'table': 'mail_accounts', 'rows': connection.execute('SELECT COUNT(*) FROM mail_accounts WHERE account_id=?', (account_id,)).fetchone()[0]},
+                {'table': 'cron_jobs', 'rows': connection.execute('SELECT COUNT(*) FROM cron_jobs WHERE account_id=?', (account_id,)).fetchone()[0]},
+                {'table': 'backup_archives', 'rows': connection.execute("SELECT COUNT(*) FROM backup_archives WHERE account_id=? AND status!='deleted'", (account_id,)).fetchone()[0]},
+            ]
+        rt = get_runtime()
+        live_mariadb = rt.is_live
+        mariadb_version = '10.11.16-MariaDB - MariaDB Server'
+        total_tables = 0
+        total_rows = 0
+        total_size = 0
+        dbs = []
+        if live_mariadb:
+            try:
+                mcon = _live_mariadb_connect()
+                try:
+                    with mcon.cursor() as cur:
+                        cur.execute('SELECT VERSION()')
+                        vrow = cur.fetchone()
+                        if vrow and vrow[0]:
+                            mariadb_version = str(vrow[0])
+                        for db_item in raw_dbs:
+                            cur.execute(
+                                'SELECT TABLE_NAME, COALESCE(TABLE_ROWS,0), COALESCE(DATA_LENGTH,0)+COALESCE(INDEX_LENGTH,0) '
+                                'FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s ORDER BY TABLE_NAME',
+                                (db_item['db_name'],),
+                            )
+                            trows = cur.fetchall()
+                            t_names = [r[0] for r in trows]
+                            r_cnt = sum(int(r[1] or 0) for r in trows)
+                            sz = sum(int(r[2] or 0) for r in trows)
+                            total_tables += len(t_names)
+                            total_rows += r_cnt
+                            total_size += sz
+                            db_item['tables'] = t_names
+                            db_item['table_count'] = len(t_names)
+                            db_item['row_count'] = r_cnt
+                            db_item['size_bytes'] = sz
+                            dbs.append(db_item)
+                finally:
+                    mcon.close()
+            except Exception:
+                live_mariadb = False
+                dbs = []
+                total_tables = total_rows = total_size = 0
+        if not live_mariadb:
+            for db_item in raw_dbs:
+                db_file = _account_db_file(account_id, db_item['db_name'])
+                t_names, r_cnt, sz = _inspect_sqlite_summary(db_file)
+                total_tables += len(t_names)
+                total_rows += r_cnt
+                total_size += sz
+                db_item['tables'] = t_names
+                db_item['table_count'] = len(t_names)
+                db_item['row_count'] = r_cnt
+                db_item['size_bytes'] = sz
+                dbs.append(db_item)
+        acc_prefix = re.sub(r'[^a-z0-9]', '', str(account_row['domain']).split('.')[0].lower())[:10] or 'account'
+        server_info = {
+            'host': 'Localhost via UNIX socket',
+            'server_addr': 'localhost:3306',
+            'server_type': 'MariaDB',
+            'ssl_status': 'SSL is not being used',
+            'server_version': mariadb_version,
+            'protocol_version': 10,
+            'user': f'vpses_{acc_prefix}@localhost',
+            'server_charset': 'utf8mb4 Unicode (utf8mb4)',
+            'default_collation': 'utf8mb4_unicode_ci',
+            'web_server': 'Nginx / Vpanel Core',
+            'db_client_version': 'libmysql - mysqlnd 8.3',
+            'php_extensions': ['mysqli', 'pdo_mysql', 'curl', 'mbstring'],
+            'php_version': '8.3',
+            'pma_version': '5.2.3',
+            'sqlite_version': sqlite3.sqlite_version,
+            'total_databases': len(dbs),
+            'total_tables': total_tables,
+            'total_rows': total_rows,
+            'total_size_bytes': total_size,
+        }
+        return {
+            'databases': dbs,
+            'workspace_tables': tables,
+            'engine': 'Live MariaDB Server' if live_mariadb else 'Isolated SQLite Sandbox / MariaDB Adapter',
+            'server_info': server_info,
+        }
+
+    @router.get('/api/accounts/{account_id}/db-studio/{db_id}/tables')
+    def db_studio_tables(request: Request, account_id: str, db_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            _authorize(connection, user, account_id)
+            db_row = connection.execute('SELECT * FROM hosting_databases WHERE id=? AND account_id=?', (db_id, account_id)).fetchone()
+            if db_row is None:
+                raise HTTPException(404, 'قاعدة البيانات غير موجودة')
+        if get_runtime().is_live:
+            mcon = _live_mariadb_connect(db_row['db_name'])
+            try:
+                tables = []
+                total_size = 0
+                with mcon.cursor() as cur:
+                    cur.execute(
+                        'SELECT TABLE_NAME, COALESCE(DATA_LENGTH,0)+COALESCE(INDEX_LENGTH,0) '
+                        'FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s ORDER BY TABLE_NAME',
+                        (db_row['db_name'],),
+                    )
+                    for tname, tsize in cur.fetchall():
+                        total_size += int(tsize or 0)
+                        cur.execute(f'SELECT COUNT(*) FROM `{tname}`')
+                        cnt = int(cur.fetchone()[0])
+                        cur.execute(f'SHOW COLUMNS FROM `{tname}`')
+                        crows = cur.fetchall()
+                        cols = [c[0] for c in crows]
+                        col_details = [
+                            {
+                                'cid': idx,
+                                'name': c[0],
+                                'type': str(c[1]),
+                                'notnull': str(c[2]).upper() == 'NO',
+                                'default_value': _json_safe_cell(c[4]),
+                                'pk': str(c[3]).upper() == 'PRI',
+                            }
+                            for idx, c in enumerate(crows)
+                        ]
+                        cur.execute(f'SHOW CREATE TABLE `{tname}`')
+                        cr = cur.fetchone()
+                        create_sql = str(cr[1]) if cr and len(cr) > 1 else ''
+                        tables.append({
+                            'name': tname,
+                            'rows': cnt,
+                            'columns': cols,
+                            'column_details': col_details,
+                            'create_sql': create_sql,
+                        })
+                return {'db_name': db_row['db_name'], 'size_bytes': total_size, 'tables': tables}
+            finally:
+                mcon.close()
+        db_file = _account_db_file(account_id, db_row['db_name'])
+        con = sqlite3.connect(db_file, timeout=10)
+        try:
+            con.execute('PRAGMA trusted_schema=OFF')
+            rows_meta = con.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+            tables = []
+            for name, create_sql in rows_meta:
+                cnt = con.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                info = con.execute(f'PRAGMA table_info("{name}")').fetchall()
+                cols = [r[1] for r in info]
+                col_details = [
+                    {
+                        'cid': r[0],
+                        'name': r[1],
+                        'type': r[2] or 'TEXT',
+                        'notnull': bool(r[3]),
+                        'default_value': r[4],
+                        'pk': bool(r[5]),
+                    }
+                    for r in info
+                ]
+                tables.append({
+                    'name': name,
+                    'rows': cnt,
+                    'columns': cols,
+                    'column_details': col_details,
+                    'create_sql': create_sql or '',
+                })
+            size_bytes = db_file.stat().st_size if db_file.exists() else 0
+            return {'db_name': db_row['db_name'], 'size_bytes': size_bytes, 'tables': tables}
+        finally:
+            con.close()
+
+    @router.post('/api/accounts/{account_id}/db-studio/{db_id}/query')
+    def db_studio_query(request: Request, account_id: str, db_id: str, body: DbQueryInput):
+        sql = body.sql.strip()
+        upper = sql.upper()
+        if any(tok in upper for tok in ('ATTACH ', 'DETACH ', 'LOAD_EXTENSION', 'PRAGMA ')) or ';' in sql.rstrip(';'):
+            raise HTTPException(422, 'نفّذ استعلامًا واحدًا فقط؛ أوامر ATTACH وPRAGMA غير مسموحة هنا')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            db_row = connection.execute('SELECT * FROM hosting_databases WHERE id=? AND account_id=?', (db_id, account_id)).fetchone()
+            if db_row is None:
+                raise HTTPException(404, 'قاعدة البيانات غير موجودة')
+        if get_runtime().is_live:
+            mcon = _live_mariadb_connect(db_row['db_name'])
+            try:
+                with mcon.cursor() as cur:
+                    cur.execute(sql.rstrip(';'))
+                    if cur.description:
+                        cols = [d[0] for d in cur.description]
+                        rows = [[_json_safe_cell(c) for c in r] for r in cur.fetchmany(200)]
+                        return {'columns': cols, 'rows': rows, 'rowcount': len(rows)}
+                    mcon.commit()
+                    return {'columns': [], 'rows': [], 'rowcount': cur.rowcount}
+            except Exception as error:
+                mcon.rollback()
+                raise HTTPException(422, f'خطأ SQL: {error}') from error
+            finally:
+                mcon.close()
+        db_file = _account_db_file(account_id, db_row['db_name'])
+        con = sqlite3.connect(db_file, timeout=10)
+        try:
+            con.execute('PRAGMA trusted_schema=OFF')
+            cur = con.execute(sql.rstrip(';'))
+            if cur.description:
+                cols = [d[0] for d in cur.description]
+                rows = [list(r) for r in cur.fetchmany(200)]
+                return {'columns': cols, 'rows': rows, 'rowcount': len(rows)}
+            con.commit()
+            return {'columns': [], 'rows': [], 'rowcount': cur.rowcount}
+        except sqlite3.Error as error:
+            con.rollback()
+            raise HTTPException(422, f'خطأ SQL: {error}') from error
+        finally:
+            con.close()
+
+    @router.get('/api/accounts/{account_id}/db-studio/{db_id}/export')
+    def db_studio_export(request: Request, account_id: str, db_id: str, fmt: str = 'sql', table: str = ''):
+        fmt_clean = fmt.strip().lower()
+        if fmt_clean not in ('sql', 'json', 'csv'):
+            raise HTTPException(422, 'صيغة التصدير غير مدعومة (sql/json/csv)')
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            _authorize(connection, user, account_id)
+            db_row = connection.execute('SELECT * FROM hosting_databases WHERE id=? AND account_id=?', (db_id, account_id)).fetchone()
+            if db_row is None:
+                raise HTTPException(404, 'قاعدة البيانات غير موجودة')
+        if get_runtime().is_live:
+            mcon = _live_mariadb_connect(db_row['db_name'])
+            try:
+                with mcon.cursor() as cur:
+                    cur.execute(
+                        'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s ORDER BY TABLE_NAME',
+                        (db_row['db_name'],),
+                    )
+                    existing = [r[0] for r in cur.fetchall()]
+                    target_tables = existing
+                    if table.strip():
+                        t_clean = _safe_ident(table, 'اسم الجدول')
+                        if t_clean not in existing:
+                            raise HTTPException(404, 'الجدول غير موجود')
+                        target_tables = [t_clean]
+                    if fmt_clean == 'sql':
+                        dump_cmd = ['mariadb-dump', '--single-transaction', db_row['db_name']]
+                        if table.strip():
+                            dump_cmd.append(target_tables[0])
+                        res = subprocess.run(dump_cmd, capture_output=True, text=True, timeout=30)
+                        content = res.stdout if res.returncode == 0 else f'-- Export error: {res.stderr}\n'
+                        filename = f"{db_row['db_name']}{('_' + target_tables[0]) if table.strip() else ''}.sql"
+                    elif fmt_clean == 'json':
+                        payload = {}
+                        for tname in target_tables:
+                            cur.execute(f'SELECT * FROM `{tname}`')
+                            cols = [d[0] for d in cur.description]
+                            payload[tname] = [dict(zip(cols, [_json_safe_cell(c) for c in r])) for r in cur.fetchall()]
+                        content = json.dumps({'database': db_row['db_name'], 'tables': payload}, ensure_ascii=False, indent=2)
+                        filename = f"{db_row['db_name']}{('_' + target_tables[0]) if table.strip() else ''}.json"
+                    else:
+                        buf = io.StringIO()
+                        writer = csv.writer(buf)
+                        if target_tables:
+                            tname = target_tables[0]
+                            cur.execute(f'SELECT * FROM `{tname}`')
+                            writer.writerow([d[0] for d in cur.description])
+                            for row in cur.fetchall():
+                                writer.writerow([_json_safe_cell(c) for c in row])
+                        content = buf.getvalue()
+                        filename = f"{db_row['db_name']}{('_' + target_tables[0]) if table.strip() else ''}.csv"
+                    return {'db_name': db_row['db_name'], 'format': fmt_clean, 'filename': filename, 'content': content}
+            finally:
+                mcon.close()
+        db_file = _account_db_file(account_id, db_row['db_name'])
+        con = sqlite3.connect(db_file, timeout=10)
+        try:
+            con.execute('PRAGMA trusted_schema=OFF')
+            existing = [r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()]
+            target_tables = existing
+            if table.strip():
+                t_clean = _safe_ident(table, 'اسم الجدول')
+                if t_clean not in existing:
+                    raise HTTPException(404, 'الجدول غير موجود')
+                target_tables = [t_clean]
+
+            if fmt_clean == 'sql':
+                if not table.strip():
+                    lines = [
+                        f"-- phpMyAdmin SQL Dump (version 5.2.3)",
+                        f"-- Database: `{db_row['db_name']}`",
+                        f"-- Server version: 10.11.16-MariaDB",
+                        "",
+                        *list(con.iterdump()),
+                    ]
+                    content = '\n'.join(lines) + '\n'
+                else:
+                    t_clean = target_tables[0]
+                    create_sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (t_clean,)).fetchone()[0]
+                    lines = [
+                        f"-- phpMyAdmin SQL Dump (version 5.2.3)",
+                        f"-- Database: `{db_row['db_name']}` | Table: `{t_clean}`",
+                        "",
+                        f"{create_sql};",
+                    ]
+                    cur = con.execute(f'SELECT * FROM "{t_clean}"')
+                    cols = [d[0] for d in cur.description]
+                    col_list = ', '.join(f'"{c}"' for c in cols)
+                    for row in cur.fetchall():
+                        vals = []
+                        for v in row:
+                            if v is None:
+                                vals.append('NULL')
+                            elif isinstance(v, (int, float)):
+                                vals.append(str(v))
+                            else:
+                                vals.append("'" + str(v).replace("'", "''") + "'")
+                        lines.append(f'INSERT INTO "{t_clean}" ({col_list}) VALUES ({", ".join(vals)});')
+                    content = '\n'.join(lines) + '\n'
+                filename = f"{db_row['db_name']}{('_' + target_tables[0]) if table.strip() else ''}.sql"
+            elif fmt_clean == 'json':
+                payload = {}
+                for tname in target_tables:
+                    cur = con.execute(f'SELECT * FROM "{tname}"')
+                    cols = [d[0] for d in cur.description]
+                    payload[tname] = [dict(zip(cols, r)) for r in cur.fetchall()]
+                content = json.dumps({'database': db_row['db_name'], 'tables': payload}, ensure_ascii=False, indent=2)
+                filename = f"{db_row['db_name']}{('_' + target_tables[0]) if table.strip() else ''}.json"
+            else:
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                if target_tables:
+                    tname = target_tables[0]
+                    cur = con.execute(f'SELECT * FROM "{tname}"')
+                    writer.writerow([d[0] for d in cur.description])
+                    for row in cur.fetchall():
+                        writer.writerow(row)
+                content = buf.getvalue()
+                filename = f"{db_row['db_name']}{('_' + target_tables[0]) if table.strip() else ''}.csv"
+            return {'db_name': db_row['db_name'], 'format': fmt_clean, 'filename': filename, 'content': content}
+        finally:
+            con.close()
+
+    @router.post('/api/accounts/{account_id}/db-studio/{db_id}/import')
+    def db_studio_import(request: Request, account_id: str, db_id: str, body: DbImportInput):
+        raw_sql = body.sql.strip()
+        upper = raw_sql.upper()
+        if any(tok in upper for tok in ('ATTACH ', 'DETACH ', 'LOAD_EXTENSION', 'PRAGMA ')):
+            raise HTTPException(422, 'أوامر ATTACH وDETACH وPRAGMA وLOAD_EXTENSION غير مسموحة في الاستيراد')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            db_row = connection.execute('SELECT * FROM hosting_databases WHERE id=? AND account_id=?', (db_id, account_id)).fetchone()
+            if db_row is None:
+                raise HTTPException(404, 'قاعدة البيانات غير موجودة')
+        statements: list[str] = []
+        buf = ''
+        for line in raw_sql.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith('--'):
+                continue
+            buf = f'{buf}\n{line}' if buf else line
+            if sqlite3.complete_statement(buf):
+                stmt = buf.strip().rstrip(';').strip()
+                if stmt:
+                    statements.append(stmt)
+                buf = ''
+        if buf.strip():
+            statements.append(buf.strip().rstrip(';').strip())
+        if not statements:
+            raise HTTPException(422, 'لم يتم العثور على عبارات SQL صالحة للاستيراد')
+        if get_runtime().is_live:
+            mcon = _live_mariadb_connect(db_row['db_name'])
+            try:
+                executed = 0
+                with mcon.cursor() as cur:
+                    for stmt in statements:
+                        su = stmt.upper().lstrip()
+                        if su in ('BEGIN', 'BEGIN TRANSACTION', 'COMMIT', 'COMMIT TRANSACTION', 'END', 'END TRANSACTION'):
+                            continue
+                        cur.execute(stmt)
+                        executed += 1
+                mcon.commit()
+                with database() as connection:
+                    _audit(connection, user['id'], 'db.import', f"{db_row['db_name']} ({executed} statements)", clock())
+                return {'ok': True, 'db_name': db_row['db_name'], 'executed': executed}
+            except Exception as error:
+                mcon.rollback()
+                raise HTTPException(422, f'خطأ أثناء الاستيراد: {error}') from error
+            finally:
+                mcon.close()
+        db_file = _account_db_file(account_id, db_row['db_name'])
+        con = sqlite3.connect(db_file, timeout=10)
+        try:
+            con.execute('PRAGMA trusted_schema=OFF')
+            executed = 0
+            for stmt in statements:
+                su = stmt.upper().lstrip()
+                if su in ('BEGIN', 'BEGIN TRANSACTION', 'COMMIT', 'COMMIT TRANSACTION', 'END', 'END TRANSACTION'):
+                    continue
+                con.execute(stmt)
+                executed += 1
+            con.commit()
+            with database() as connection:
+                _audit(connection, user['id'], 'db.import', f"{db_row['db_name']} ({executed} statements)", clock())
+            return {'ok': True, 'db_name': db_row['db_name'], 'executed': executed}
+        except sqlite3.Error as error:
+            con.rollback()
+            raise HTTPException(422, f'خطأ أثناء الاستيراد: {error}') from error
+        finally:
+            con.close()
+
+    @router.post('/api/accounts/{account_id}/db-studio/{db_id}/tables/create')
+    def db_studio_create_table(request: Request, account_id: str, db_id: str, body: DbCreateTableInput):
+        t_name = _safe_ident(body.table_name, 'اسم الجدول')
+        col_defs: list[str] = []
+        seen_cols: set[str] = set()
+        for col in body.columns:
+            c_name = _safe_ident(col.name, 'اسم العمود')
+            if c_name.lower() in seen_cols:
+                raise HTTPException(422, f'اسم العمود مكرر: {c_name}')
+            seen_cols.add(c_name.lower())
+            base_type = col.col_type.strip().upper().split('(')[0]
+            if base_type not in _ALLOWED_COL_TYPES:
+                raise HTTPException(422, f'نوع العمود غير مدعوم: {col.col_type}')
+            sql_type = 'INTEGER' if (col.primary_key and col.auto_increment) else base_type
+            parts = [f'"{c_name}"', sql_type]
+            if col.primary_key:
+                parts.append('PRIMARY KEY')
+                if col.auto_increment:
+                    parts.append('AUTOINCREMENT')
+            elif not col.nullable:
+                parts.append('NOT NULL')
+            if col.default_value != '' and not col.primary_key:
+                escaped = col.default_value.replace("'", "''")
+                parts.append(f"DEFAULT '{escaped}'")
+            col_defs.append(' '.join(parts))
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            db_row = connection.execute('SELECT * FROM hosting_databases WHERE id=? AND account_id=?', (db_id, account_id)).fetchone()
+            if db_row is None:
+                raise HTTPException(404, 'قاعدة البيانات غير موجودة')
+        if get_runtime().is_live:
+            m_defs: list[str] = []
+            for col in body.columns:
+                c_name = _safe_ident(col.name, 'اسم العمود')
+                base_type = col.col_type.strip().upper().split('(')[0]
+                mtype = 'INT' if base_type in ('INT', 'INTEGER') else ('VARCHAR(255)' if base_type == 'VARCHAR' else base_type)
+                parts = [f'`{c_name}`', mtype]
+                if col.primary_key:
+                    parts.append('PRIMARY KEY')
+                    if col.auto_increment:
+                        parts.append('AUTO_INCREMENT')
+                elif not col.nullable:
+                    parts.append('NOT NULL')
+                if col.default_value != '' and not col.primary_key:
+                    escaped = col.default_value.replace("'", "''")
+                    parts.append(f"DEFAULT '{escaped}'")
+                m_defs.append(' '.join(parts))
+            mcon = _live_mariadb_connect(db_row['db_name'])
+            try:
+                with mcon.cursor() as cur:
+                    cur.execute(f'CREATE TABLE `{t_name}` ({", ".join(m_defs)}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4')
+                mcon.commit()
+                with database() as connection:
+                    _audit(connection, user['id'], 'db.table.create', f"{db_row['db_name']}.{t_name}", clock())
+                return {'ok': True, 'db_name': db_row['db_name'], 'table_name': t_name}
+            except Exception as error:
+                mcon.rollback()
+                raise HTTPException(422, f'تعذر إنشاء الجدول: {error}') from error
+            finally:
+                mcon.close()
+        db_file = _account_db_file(account_id, db_row['db_name'])
+        con = sqlite3.connect(db_file, timeout=10)
+        try:
+            con.execute('PRAGMA trusted_schema=OFF')
+            con.execute(f'CREATE TABLE "{t_name}" ({", ".join(col_defs)})')
+            con.commit()
+            with database() as connection:
+                _audit(connection, user['id'], 'db.table.create', f"{db_row['db_name']}.{t_name}", clock())
+            return {'ok': True, 'db_name': db_row['db_name'], 'table_name': t_name}
+        except sqlite3.Error as error:
+            con.rollback()
+            raise HTTPException(422, f'تعذر إنشاء الجدول: {error}') from error
+        finally:
+            con.close()
+
+    @router.post('/api/accounts/{account_id}/db-studio/{db_id}/tables/{table_name}/insert')
+    def db_studio_insert_row(request: Request, account_id: str, db_id: str, table_name: str, body: DbInsertRowInput):
+        t_name = _safe_ident(table_name, 'اسم الجدول')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            db_row = connection.execute('SELECT * FROM hosting_databases WHERE id=? AND account_id=?', (db_id, account_id)).fetchone()
+            if db_row is None:
+                raise HTTPException(404, 'قاعدة البيانات غير موجودة')
+        if get_runtime().is_live:
+            mcon = _live_mariadb_connect(db_row['db_name'])
+            try:
+                with mcon.cursor() as cur:
+                    cur.execute(f'SHOW COLUMNS FROM `{t_name}`')
+                    valid_cols = {r[0] for r in cur.fetchall()}
+                    if not valid_cols:
+                        raise HTTPException(404, 'الجدول غير موجود')
+                    cols = [k for k, v in body.values.items() if k in valid_cols and v != '']
+                    vals = [body.values[k] for k in cols]
+                    if cols:
+                        col_sql = ', '.join(f'`{c}`' for c in cols)
+                        q_sql = ', '.join('%s' for _ in cols)
+                        cur.execute(f'INSERT INTO `{t_name}` ({col_sql}) VALUES ({q_sql})', vals)
+                    else:
+                        cur.execute(f'INSERT INTO `{t_name}` () VALUES ()')
+                    last_id = cur.lastrowid
+                mcon.commit()
+                return {'ok': True, 'lastrowid': last_id}
+            except Exception as error:
+                mcon.rollback()
+                raise HTTPException(422, f'تعذر إدخال السجل: {error}') from error
+            finally:
+                mcon.close()
+        db_file = _account_db_file(account_id, db_row['db_name'])
+        con = sqlite3.connect(db_file, timeout=10)
+        try:
+            con.execute('PRAGMA trusted_schema=OFF')
+            info = con.execute(f'PRAGMA table_info("{t_name}")').fetchall()
+            if not info:
+                raise HTTPException(404, 'الجدول غير موجود')
+            valid_cols = {r[1] for r in info}
+            cols = []
+            vals = []
+            for k, v in body.values.items():
+                if k in valid_cols and v != '':
+                    cols.append(k)
+                    vals.append(v)
+            if cols:
+                col_sql = ', '.join(f'"{c}"' for c in cols)
+                q_sql = ', '.join('?' for _ in cols)
+                cur = con.execute(f'INSERT INTO "{t_name}" ({col_sql}) VALUES ({q_sql})', vals)
+            else:
+                cur = con.execute(f'INSERT INTO "{t_name}" DEFAULT VALUES')
+            con.commit()
+            return {'ok': True, 'lastrowid': cur.lastrowid}
+        except sqlite3.Error as error:
+            con.rollback()
+            raise HTTPException(422, f'تعذر إدخال السجل: {error}') from error
+        finally:
+            con.close()
+
+    @router.post('/api/accounts/{account_id}/db-studio/{db_id}/tables/{table_name}/action')
+    def db_studio_table_action(request: Request, account_id: str, db_id: str, table_name: str, body: DbTableActionInput):
+        t_name = _safe_ident(table_name, 'اسم الجدول')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            db_row = connection.execute('SELECT * FROM hosting_databases WHERE id=? AND account_id=?', (db_id, account_id)).fetchone()
+            if db_row is None:
+                raise HTTPException(404, 'قاعدة البيانات غير موجودة')
+        if get_runtime().is_live:
+            mcon = _live_mariadb_connect(db_row['db_name'])
+            try:
+                with mcon.cursor() as cur:
+                    if body.action == 'truncate':
+                        cur.execute(f'TRUNCATE TABLE `{t_name}`')
+                    else:
+                        cur.execute(f'DROP TABLE `{t_name}`')
+                mcon.commit()
+                with database() as connection:
+                    _audit(connection, user['id'], f'db.table.{body.action}', f"{db_row['db_name']}.{t_name}", clock())
+                return {'ok': True, 'action': body.action, 'table_name': t_name}
+            except Exception as error:
+                mcon.rollback()
+                raise HTTPException(422, f'تعذر تنفيذ العملية: {error}') from error
+            finally:
+                mcon.close()
+        db_file = _account_db_file(account_id, db_row['db_name'])
+        con = sqlite3.connect(db_file, timeout=10)
+        try:
+            con.execute('PRAGMA trusted_schema=OFF')
+            exists = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t_name,)).fetchone()
+            if not exists:
+                raise HTTPException(404, 'الجدول غير موجود')
+            if body.action == 'truncate':
+                con.execute(f'DELETE FROM "{t_name}"')
+            else:
+                con.execute(f'DROP TABLE "{t_name}"')
+            con.commit()
+            with database() as connection:
+                _audit(connection, user['id'], f'db.table.{body.action}', f"{db_row['db_name']}.{t_name}", clock())
+            return {'ok': True, 'action': body.action, 'table_name': t_name}
+        except sqlite3.Error as error:
+            con.rollback()
+            raise HTTPException(422, f'تعذر تنفيذ العملية: {error}') from error
+        finally:
+            con.close()
+
+    # === File Manager Extended Operations (mkdir, rename, delete) ===
+
+    @router.post('/api/accounts/{account_id}/files/mkdir')
+    def files_mkdir(request: Request, account_id: str, body: FilePathInput):
+        target = file_history.safe_target(state, account_id, body.path)
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            if target.exists():
+                raise HTTPException(409, 'المجلد أو الملف موجود بالفعل')
+            if not target.parent.is_dir():
+                raise HTTPException(422, 'المجلد الأب غير موجود')
+            target.mkdir(mode=0o700)
+            _audit(connection, user['id'], 'file.mkdir', f'{account_id}/{body.path}', clock())
+            return {'ok': True, 'path': body.path}
+
+    @router.post('/api/accounts/{account_id}/files/rename')
+    def files_rename(request: Request, account_id: str, body: FileRenameInput):
+        src = file_history.safe_target(state, account_id, body.old_path)
+        dst = file_history.safe_target(state, account_id, body.new_path)
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            if not src.exists():
+                raise HTTPException(404, 'المسار المصدر غير موجود')
+            if dst.exists():
+                raise HTTPException(409, 'المسار الهدف موجود بالفعل')
+            if not dst.parent.is_dir():
+                raise HTTPException(422, 'المجلد الهدف غير موجود')
+            src.replace(dst)
+            _audit(connection, user['id'], 'file.rename', f'{account_id}:{body.old_path}->{body.new_path}', clock())
+            return {'ok': True, 'path': body.new_path}
+
+    @router.delete('/api/accounts/{account_id}/files')
+    def files_delete(request: Request, account_id: str, path: str):
+        target = file_history.safe_target(state, account_id, path)
+        if not path or path in ('public_html',):
+            raise HTTPException(422, 'لا يمكن حذف المجلد الجذري أو public_html')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            if not target.exists():
+                raise HTTPException(404, 'المسار غير موجود')
+            if target.is_dir():
+                if any(target.iterdir()):
+                    raise HTTPException(409, 'المجلد غير فارغ؛ احذف محتوياته أولًا')
+                target.rmdir()
+            else:
+                target.unlink()
+            _audit(connection, user['id'], 'file.delete', f'{account_id}/{path}', clock())
+            return {'ok': True}
+
+    # === 4. Email Pro: Track Delivery, Lists, Filters, Importer, PGP, BoxTrapper ===
+
+    @router.get('/api/accounts/{account_id}/mail-pro')
+    def get_mail_pro(request: Request, account_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            account = _authorize(connection, user, account_id)
+            lists = [
+                {**dict(r), 'members': json.loads(r['members_json'])}
+                for r in connection.execute('SELECT * FROM mail_lists WHERE account_id=? ORDER BY created DESC', (account_id,)).fetchall()
+            ]
+            filters = [dict(r) for r in connection.execute(
+                'SELECT * FROM mail_filters WHERE account_id=? ORDER BY created DESC', (account_id,)
+            ).fetchall()]
+            logs = [dict(r) for r in connection.execute(
+                'SELECT * FROM mail_delivery_logs WHERE account_id=? ORDER BY created DESC LIMIT 50', (account_id,)
+            ).fetchall()]
+            pgp = [dict(r) for r in connection.execute(
+                'SELECT * FROM mail_pgp_keys WHERE account_id=? ORDER BY created DESC', (account_id,)
+            ).fetchall()]
+            box = connection.execute('SELECT * FROM mail_boxtrapper WHERE account_id=?', (account_id,)).fetchone()
+            box_dict = {'enabled': bool(box['enabled']), 'whitelist': json.loads(box['whitelist_json'])} if box else {'enabled': False, 'whitelist': []}
+            mailboxes = [dict(r) for r in connection.execute(
+                'SELECT email, quota_mb, status FROM mail_accounts WHERE account_id=? ORDER BY email ASC', (account_id,)
+            ).fetchall()]
+            return {
+                'domain': account['domain'],
+                'lists': lists,
+                'filters': filters,
+                'delivery_logs': logs,
+                'pgp_keys': pgp,
+                'boxtrapper': box_dict,
+                'disk_usage': [{**m, 'used_mb': 0} for m in mailboxes],
+            }
+
+    @router.post('/api/accounts/{account_id}/mail/lists')
+    def add_mail_list(request: Request, account_id: str, body: MailListInput):
+        domain = hosting_controls._validate_domain(body.domain)
+        lname = body.list_name.strip().lower()
+        if not re.fullmatch(r'^[a-z0-9._-]{2,48}$', lname):
+            raise HTTPException(422, 'اسم القائمة البريدية غير صالح')
+        members = sorted({m.strip().lower() for m in body.members if '@' in m})
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            account = _authorize(connection, user, account_id, writable=True)
+            if domain not in hosting_controls._account_owned_domains(connection, account):
+                raise HTTPException(404, 'النطاق غير تابع للحساب')
+            lid = secrets.token_hex(12)
+            ts = clock()
+            try:
+                connection.execute(
+                    'INSERT INTO mail_lists VALUES(?,?,?,?,?,?)',
+                    (lid, account_id, lname, domain, json.dumps(members), ts),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, 'القائمة البريدية موجودة بالفعل')
+            _audit(connection, user['id'], 'mail.list_create', f'{lname}@{domain}', ts)
+            return {'id': lid, 'list_name': lname, 'domain': domain, 'members': members}
+
+    @router.post('/api/accounts/{account_id}/mail/filters')
+    def add_mail_filter(request: Request, account_id: str, body: MailFilterInput):
+        if body.scope not in ('account', 'mailbox') or body.match_field not in ('subject', 'from', 'to', 'body') or body.action not in ('discard', 'deliver_junk', 'forward', 'tag'):
+            raise HTTPException(422, 'بيانات مرشح البريد غير صالحة')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            fid = secrets.token_hex(12)
+            ts = clock()
+            connection.execute(
+                'INSERT INTO mail_filters VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (fid, account_id, body.scope, body.target_email.strip().lower(), body.rule_name.strip(), body.match_field, body.match_op, body.match_value.strip(), body.action, ts),
+            )
+            _audit(connection, user['id'], 'mail.filter_add', body.rule_name, ts)
+            return dict(connection.execute('SELECT * FROM mail_filters WHERE id=?', (fid,)).fetchone())
+
+    @router.post('/api/accounts/{account_id}/mail/import')
+    def import_mail_csv(request: Request, account_id: str, body: MailImportInput):
+        if body.kind not in ('accounts', 'forwarders'):
+            raise HTTPException(422, 'نوع الاستيراد غير صالح')
+        reader = csv.reader(io.StringIO(body.csv_text.strip()))
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            account = _authorize(connection, user, account_id, writable=True)
+            owned = hosting_controls._account_owned_domains(connection, account)
+            ts = clock()
+            imported = 0
+            for row in reader:
+                if not row or len(row) < 2:
+                    continue
+                if body.kind == 'accounts':
+                    email = row[0].strip().lower()
+                    pwd = row[1].strip()
+                    quota = int(row[2]) if len(row) > 2 and row[2].strip().isdigit() else 500
+                    if '@' not in email or len(pwd) < 8:
+                        continue
+                    local, dom = email.split('@', 1)
+                    if dom not in owned:
+                        continue
+                    packages_quotas.check_quota(connection, account_id, 'emails', delta=1)
+                    try:
+                        connection.execute(
+                            'INSERT INTO mail_accounts VALUES(?,?,?,?,?,?,?,?,?)',
+                            (secrets.token_hex(12), account_id, email, local, dom, _hash_secret(pwd), quota, 'active', ts),
+                        )
+                        connection.execute('UPDATE account_quotas SET emails_used=emails_used+1, updated=? WHERE account_id=?', (ts, account_id))
+                        imported += 1
+                    except sqlite3.IntegrityError:
+                        continue
+                else:
+                    src = row[0].strip().lower()
+                    dst = row[1].strip().lower()
+                    if '@' in src and '@' in dst and src.split('@', 1)[1] in owned:
+                        connection.execute('INSERT INTO mail_forwarders VALUES(?,?,?,?,?)', (secrets.token_hex(12), account_id, src, dst, ts))
+                        imported += 1
+            _audit(connection, user['id'], 'mail.import', f'{account_id}:{body.kind}:{imported}', ts)
+            return {'imported': imported}
+
+    @router.post('/api/accounts/{account_id}/mail/pgp')
+    def add_mail_pgp(request: Request, account_id: str, body: MailPgpInput):
+        if 'BEGIN PGP PUBLIC KEY BLOCK' not in body.public_key_armored:
+            raise HTTPException(422, 'يرجى إدخال مفتاح PGP عام صالح')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            kid = hashlib.sha256(body.public_key_armored.encode()).hexdigest()[:16].upper()
+            pid = secrets.token_hex(12)
+            ts = clock()
+            connection.execute(
+                'INSERT INTO mail_pgp_keys VALUES(?,?,?,?,?,?)',
+                (pid, account_id, body.email.strip().lower(), kid, body.public_key_armored.strip(), ts),
+            )
+            return dict(connection.execute('SELECT * FROM mail_pgp_keys WHERE id=?', (pid,)).fetchone())
+
+    @router.put('/api/accounts/{account_id}/mail/boxtrapper')
+    def set_boxtrapper(request: Request, account_id: str, body: BoxTrapperInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            clean = sorted({w.strip().lower() for w in body.whitelist if '@' in w})
+            connection.execute(
+                'INSERT OR REPLACE INTO mail_boxtrapper VALUES(?,?,?,?)',
+                (account_id, 1 if body.enabled else 0, json.dumps(clean), ts),
+            )
+            return {'enabled': body.enabled, 'whitelist': clean}
+
+    @router.post('/api/accounts/{account_id}/mail/delivery-test')
+    def record_delivery_test(request: Request, account_id: str):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            account = _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            lid = secrets.token_hex(12)
+            connection.execute(
+                'INSERT INTO mail_delivery_logs VALUES(?,?,?,?,?,?,?,?)',
+                (lid, account_id, f'postmaster@{account["domain"]}', user['email'], 'اختبار مسار التسليم', 'queued_local', 'سُجل الحدث محليًا بانتظار Postfix على Linux', ts),
+            )
+            return dict(connection.execute('SELECT * FROM mail_delivery_logs WHERE id=?', (lid,)).fetchone())
+
+    # === 5. Security Pro: Hotlink Protection & ModSecurity WAF ===
+
+    @router.get('/api/accounts/{account_id}/security-pro')
+    def get_security_pro(request: Request, account_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            _authorize(connection, user, account_id)
+            hotlink = connection.execute('SELECT * FROM hotlink_rules WHERE account_id=?', (account_id,)).fetchone()
+            waf = connection.execute('SELECT * FROM waf_settings WHERE account_id=?', (account_id,)).fetchone()
+            return {
+                'hotlink': {
+                    'enabled': bool(hotlink['enabled']),
+                    'allowed_domains': json.loads(hotlink['allowed_domains_json']),
+                    'extensions': hotlink['extensions'],
+                    'allow_direct': bool(hotlink['allow_direct']),
+                } if hotlink else {'enabled': False, 'allowed_domains': [], 'extensions': 'jpg,jpeg,png,gif,webp,svg', 'allow_direct': True},
+                'waf': {
+                    'mode': waf['mode'],
+                    'paranoia_level': waf['paranoia_level'],
+                    'disabled_rules': json.loads(waf['disabled_rules_json']),
+                } if waf else {'mode': 'on', 'paranoia_level': 1, 'disabled_rules': []},
+            }
+
+    @router.put('/api/accounts/{account_id}/hotlink')
+    def put_hotlink(request: Request, account_id: str, body: HotlinkInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            clean_doms = [hosting_controls._validate_domain(d) for d in body.allowed_domains if d.strip()]
+            connection.execute(
+                'INSERT OR REPLACE INTO hotlink_rules VALUES(?,?,?,?,?,?)',
+                (account_id, 1 if body.enabled else 0, json.dumps(clean_doms), body.extensions.strip(), 1 if body.allow_direct else 0, ts),
+            )
+            _audit(connection, user['id'], 'security.hotlink_updated', account_id, ts)
+            return {'enabled': body.enabled, 'allowed_domains': clean_doms, 'extensions': body.extensions.strip(), 'allow_direct': body.allow_direct}
+
+    @router.put('/api/accounts/{account_id}/waf')
+    def put_waf(request: Request, account_id: str, body: WafInput):
+        if body.mode not in ('on', 'detection', 'off'):
+            raise HTTPException(422, 'وضع ModSecurity غير صالح')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            clean_rules = [r.strip() for r in body.disabled_rules if re.fullmatch(r'^[0-9]{4,8}$', r.strip())]
+            connection.execute(
+                'INSERT OR REPLACE INTO waf_settings VALUES(?,?,?,?,?)',
+                (account_id, body.mode, body.paranoia_level, json.dumps(clean_rules), ts),
+            )
+            _audit(connection, user['id'], 'security.waf_updated', f'{account_id}:{body.mode}', ts)
+            return {'mode': body.mode, 'paranoia_level': body.paranoia_level, 'disabled_rules': clean_rules}
+
+    # === 6. Software & Advanced Pro: App Manager, Runtime Packages, Indexes, Handlers, MIME ===
+
+    @router.get('/api/accounts/{account_id}/software-pro')
+    def get_software_pro(request: Request, account_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            _authorize(connection, user, account_id)
+            apps = [dict(r) for r in connection.execute('SELECT * FROM app_deployments WHERE account_id=? ORDER BY created DESC', (account_id,)).fetchall()]
+            pkgs = [dict(r) for r in connection.execute('SELECT * FROM runtime_packages WHERE account_id=? ORDER BY ecosystem, package_name', (account_id,)).fetchall()]
+            indexes = [dict(r) for r in connection.execute('SELECT * FROM apache_indexes WHERE account_id=? ORDER BY rel_path', (account_id,)).fetchall()]
+            handlers = [dict(r) for r in connection.execute('SELECT * FROM apache_handlers WHERE account_id=? ORDER BY extension', (account_id,)).fetchall()]
+            mimes = [dict(r) for r in connection.execute('SELECT * FROM mime_types WHERE account_id=? ORDER BY extension', (account_id,)).fetchall()]
+            return {'apps': apps, 'packages': pkgs, 'indexes': indexes, 'handlers': handlers, 'mime_types': mimes}
+
+    @router.post('/api/accounts/{account_id}/apps')
+    def register_app(request: Request, account_id: str, body: AppDeployInput):
+        if body.runtime not in RUNTIMES:
+            raise HTTPException(422, 'بيئة التشغيل غير مدعومة (nodejs / python / ruby)')
+        domain = hosting_controls._validate_domain(body.domain)
+        app_dir = file_history.safe_target(state, account_id, body.app_root)
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            account = _authorize(connection, user, account_id, writable=True)
+            if domain not in hosting_controls._account_owned_domains(connection, account):
+                raise HTTPException(404, 'النطاق غير تابع للحساب')
+            ts = clock()
+            aid = secrets.token_hex(12)
+            app_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            connection.execute(
+                'INSERT INTO app_deployments VALUES(?,?,?,?,?,?,?,?,?)',
+                (aid, account_id, body.name.strip(), body.runtime, body.app_root, body.startup_file.strip(), domain, 'configured', ts),
+            )
+            _audit(connection, user['id'], 'app.register', f'{body.runtime}:{body.name}', ts)
+            return dict(connection.execute('SELECT * FROM app_deployments WHERE id=?', (aid,)).fetchone())
+
+    @router.post('/api/accounts/{account_id}/runtime-packages')
+    def add_runtime_package(request: Request, account_id: str, body: RuntimePackageInput):
+        if body.ecosystem not in ECOSYSTEMS or not re.fullmatch(r'^[a-zA-Z0-9._:/-]{1,80}$', body.package_name.strip()):
+            raise HTTPException(422, 'بيانات الحزمة غير صالحة')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            pid = secrets.token_hex(12)
+            ts = clock()
+            connection.execute(
+                'INSERT OR REPLACE INTO runtime_packages VALUES(?,?,?,?,?,?)',
+                (pid, account_id, body.ecosystem, body.package_name.strip(), body.version.strip(), ts),
+            )
+            return dict(connection.execute('SELECT * FROM runtime_packages WHERE account_id=? AND ecosystem=? AND package_name=?', (account_id, body.ecosystem, body.package_name.strip())).fetchone())
+
+    @router.put('/api/accounts/{account_id}/indexes')
+    def set_directory_index(request: Request, account_id: str, body: IndexRuleInput):
+        if body.index_type not in INDEX_MODES:
+            raise HTTPException(422, 'وضع الفهرسة غير صالح')
+        file_history.safe_target(state, account_id, body.rel_path)
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            connection.execute(
+                'INSERT OR REPLACE INTO apache_indexes VALUES(?,?,?,?,?)',
+                (secrets.token_hex(12), account_id, body.rel_path, body.index_type, ts),
+            )
+            return dict(connection.execute('SELECT * FROM apache_indexes WHERE account_id=? AND rel_path=?', (account_id, body.rel_path)).fetchone())
+
+    @router.post('/api/accounts/{account_id}/handlers')
+    def add_apache_handler(request: Request, account_id: str, body: HandlerInput):
+        ext = body.extension.strip().lower()
+        if not re.fullmatch(r'^\.[a-z0-9]{1,12}$', ext) or not re.fullmatch(r'^[a-z0-9._-]{2,64}$', body.handler.strip()):
+            raise HTTPException(422, 'امتداد أو معالج غير صالح')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            connection.execute(
+                'INSERT OR REPLACE INTO apache_handlers VALUES(?,?,?,?,?)',
+                (secrets.token_hex(12), account_id, ext, body.handler.strip(), ts),
+            )
+            return dict(connection.execute('SELECT * FROM apache_handlers WHERE account_id=? AND extension=?', (account_id, ext)).fetchone())
+
+    @router.post('/api/accounts/{account_id}/mime-types')
+    def add_mime_type(request: Request, account_id: str, body: MimeInput):
+        ext = body.extension.strip().lower()
+        if not re.fullmatch(r'^\.[a-z0-9]{1,12}$', ext) or not re.fullmatch(r'^[a-z0-9.+_-]+/[a-z0-9.+_-]+$', body.mime_type.strip().lower()):
+            raise HTTPException(422, 'امتداد أو نوع MIME غير صالح')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            connection.execute(
+                'INSERT OR REPLACE INTO mime_types VALUES(?,?,?,?,?)',
+                (secrets.token_hex(12), account_id, ext, body.mime_type.strip().lower(), ts),
+            )
+            return dict(connection.execute('SELECT * FROM mime_types WHERE account_id=? AND extension=?', (account_id, ext)).fetchone())
+
+    # === 7. Account Sub-Users / Team & Metrics Config ===
+
+    @router.get('/api/accounts/{account_id}/subusers')
+    def list_subusers(request: Request, account_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            _authorize(connection, user, account_id)
+            rows = connection.execute(
+                'SELECT id, account_id, username, email, role_label, services_json, status, created FROM account_subusers WHERE account_id=? ORDER BY created DESC',
+                (account_id,),
+            ).fetchall()
+            return {'items': [{**dict(r), 'services': json.loads(r['services_json'])} for r in rows]}
+
+    @router.post('/api/accounts/{account_id}/subusers')
+    def create_subuser(request: Request, account_id: str, body: SubuserInput):
+        uname = body.username.strip().lower()
+        if not re.fullmatch(r'^[a-z][a-z0-9._-]{2,31}$', uname):
+            raise HTTPException(422, 'اسم المستخدم الفرعي غير صالح')
+        allowed_services = {'files', 'ftp', 'email', 'webdisk', 'backups', 'dns', 'databases'}
+        services = sorted({s for s in body.services if s in allowed_services}) or ['files']
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            sid = secrets.token_hex(12)
+            ts = clock()
+            try:
+                connection.execute(
+                    'INSERT INTO account_subusers VALUES(?,?,?,?,?,?,?,?,?)',
+                    (sid, account_id, uname, body.email.strip().lower(), body.role_label.strip(), json.dumps(services), _hash_secret(body.password), 'active', ts),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, 'المستخدم الفرعي موجود بالفعل')
+            _audit(connection, user['id'], 'subuser.create', f'{account_id}:{uname}', ts)
+            row = dict(connection.execute(
+                'SELECT id, account_id, username, email, role_label, services_json, status, created FROM account_subusers WHERE id=?', (sid,)
+            ).fetchone())
+            row['services'] = json.loads(row.pop('services_json'))
+            return row
+
+    @router.delete('/api/accounts/{account_id}/subusers/{subuser_id}')
+    def delete_subuser(request: Request, account_id: str, subuser_id: str):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            if not connection.execute('SELECT 1 FROM account_subusers WHERE id=? AND account_id=?', (subuser_id, account_id)).fetchone():
+                raise HTTPException(404, 'المستخدم الفرعي غير موجود')
+            connection.execute('DELETE FROM account_subusers WHERE id=?', (subuser_id,))
+            return {'ok': True}
+
+    @router.get('/api/accounts/{account_id}/metrics-config')
+    def get_metrics_config(request: Request, account_id: str):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            _authorize(connection, user, account_id)
+            row = connection.execute('SELECT * FROM metrics_config WHERE account_id=?', (account_id,)).fetchone()
+            return dict(row) if row else {'account_id': account_id, 'awstats_enabled': 1, 'webalizer_enabled': 1, 'analog_enabled': 0, 'retention_days': 30}
+
+    @router.put('/api/accounts/{account_id}/metrics-config')
+    def put_metrics_config(request: Request, account_id: str, body: MetricsConfigInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            _authorize(connection, user, account_id, writable=True)
+            ts = clock()
+            connection.execute(
+                'INSERT OR REPLACE INTO metrics_config VALUES(?,?,?,?,?,?)',
+                (account_id, 1 if body.awstats_enabled else 0, 1 if body.webalizer_enabled else 0, 1 if body.analog_enabled else 0, body.retention_days, ts),
+            )
+            return dict(connection.execute('SELECT * FROM metrics_config WHERE account_id=?', (account_id,)).fetchone())
+
+    # === 8. WHM Server-Level Configuration, IP Pool, DNS Cluster, Service Monitor ===
+
+    @router.get('/api/whm/server')
+    def get_whm_server(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة لإدارة WHM')
+            settings = {
+                r['key']: json.loads(r['value_json'])
+                for r in connection.execute('SELECT key, value_json FROM whm_settings').fetchall()
+            }
+            ips = [dict(r) for r in connection.execute('SELECT * FROM server_ips ORDER BY created DESC').fetchall()]
+            cluster = [dict(r) for r in connection.execute('SELECT * FROM dns_cluster_nodes ORDER BY created DESC').fetchall()]
+            migrations = [r['version'] for r in connection.execute('SELECT version FROM schema_migrations ORDER BY version ASC').fetchall()]
+            jobs_stats = {
+                'queued': connection.execute("SELECT COUNT(*) FROM durable_jobs WHERE state='queued'").fetchone()[0],
+                'running': connection.execute("SELECT COUNT(*) FROM durable_jobs WHERE state='running'").fetchone()[0],
+                'failed': connection.execute("SELECT COUNT(*) FROM durable_jobs WHERE state='failed'").fetchone()[0],
+                'succeeded': connection.execute("SELECT COUNT(*) FROM durable_jobs WHERE state='succeeded'").fetchone()[0],
+            }
+            telemetry = get_runtime().collect_live_telemetry()
+            cs = telemetry['core_services']
+            return {
+                'settings': settings,
+                'ips': ips,
+                'cluster': cluster,
+                'telemetry': telemetry,
+                'services': [
+                    {'name': 'FastAPI Control Plane', 'status': 'active', 'detail': telemetry['execution_mode']},
+                    {'name': 'Nginx Web Server', 'status': cs['nginx'], 'detail': 'Real Nginx Vhost Adapter'},
+                    {'name': 'MariaDB Server', 'status': cs['mariadb'], 'detail': 'Real MariaDB Adapter'},
+                    {'name': 'PHP-FPM Pool Manager', 'status': cs['php_fpm'], 'detail': 'Multi-PHP FPM Adapter'},
+                    {'name': 'SQLite + WAL/Migrations', 'status': 'active', 'detail': f'{len(migrations)} migrations applied'},
+                    {'name': 'Backup Vault (SHA-256)', 'status': 'active', 'detail': 'Active with pre-restore snapshots'},
+                    {'name': 'Durable Jobs Worker', 'status': 'active', 'detail': f"Queued {jobs_stats['queued']} · Done {jobs_stats['succeeded']}"},
+                ],
+                'jobs_stats': jobs_stats,
+            }
+
+    @router.put('/api/whm/settings')
+    def put_whm_settings(request: Request, body: WhmSettingsInput):
+        if body.default_php not in hosting_controls.PHP_VERSIONS:
+            raise HTTPException(422, 'إصدار PHP الافتراضي غير مدعوم')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            payload = body.model_dump()
+            for k, v in payload.items():
+                connection.execute('INSERT OR REPLACE INTO whm_settings VALUES(?,?,?)', (k, json.dumps(v), ts))
+            _audit(connection, user['id'], 'whm.settings_updated', body.hostname, ts)
+            return {'ok': True, 'settings': payload}
+
+    @router.post('/api/whm/ips')
+    def add_server_ip(request: Request, body: ServerIpInput):
+        if body.kind not in ('shared', 'dedicated'):
+            raise HTTPException(422, 'نوع IP يجب أن يكون shared أو dedicated')
+        try:
+            clean_ip = str(ipaddress.ip_address(body.ip_address.strip()))
+        except ValueError as error:
+            raise HTTPException(422, 'عنوان IP غير صالح') from error
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            iid = secrets.token_hex(12)
+            try:
+                connection.execute(
+                    'INSERT INTO server_ips VALUES(?,?,?,?,?,?,?)',
+                    (iid, clean_ip, body.netmask.strip(), body.interface_name.strip(), body.kind, body.notes.strip(), ts),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, 'عنوان IP مضاف بالفعل')
+            _audit(connection, user['id'], 'whm.ip_add', clean_ip, ts)
+            return dict(connection.execute('SELECT * FROM server_ips WHERE id=?', (iid,)).fetchone())
+
+    @router.delete('/api/whm/ips/{ip_id}')
+    def delete_server_ip(request: Request, ip_id: str):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            connection.execute('DELETE FROM server_ips WHERE id=?', (ip_id,))
+            return {'ok': True}
+
+    @router.post('/api/whm/dns-cluster')
+    def add_cluster_node(request: Request, body: DnsClusterNodeInput):
+        host = hosting_controls._validate_domain(body.hostname)
+        if body.role not in ('synchronize', 'write-only', 'standalone'):
+            raise HTTPException(422, 'دور عقدة DNS غير صالح')
+        try:
+            clean_ip = str(ipaddress.ip_address(body.ip_address.strip()))
+        except ValueError as error:
+            raise HTTPException(422, 'عنوان IP غير صالح') from error
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            nid = secrets.token_hex(12)
+            try:
+                connection.execute(
+                    'INSERT INTO dns_cluster_nodes VALUES(?,?,?,?,?,?)',
+                    (nid, host, clean_ip, body.role, 'online', ts),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, 'عقدة DNS مسجلة بالفعل')
+            _audit(connection, user['id'], 'whm.dns_cluster_add', host, ts)
+            return dict(connection.execute('SELECT * FROM dns_cluster_nodes WHERE id=?', (nid,)).fetchone())
+
+    @router.delete('/api/whm/dns-cluster/{node_id}')
+    def delete_cluster_node(request: Request, node_id: str):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            connection.execute('DELETE FROM dns_cluster_nodes WHERE id=?', (node_id,))
+            return {'ok': True}
+
+    @router.post('/api/whm/run-worker')
+    def run_worker_cycle(request: Request):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            sched_res = backup_engine.run_due_schedules(state, connection, actor=user['id'])
+        processed = []
+        if job_worker is not None:
+            for _ in range(10):
+                done = job_worker.run_one()
+                if done is None:
+                    break
+                processed.append({'id': done['id'], 'job_type': done['job_type'], 'state': done['state']})
+        return {'schedules': sched_res, 'jobs_processed': processed}
+
+    return router

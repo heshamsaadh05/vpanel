@@ -1,0 +1,1899 @@
+"use strict";
+
+const $ = (s) => document.querySelector(s);
+const VPANEL_ORIGIN = (location.protocol || "http:") + "//" + (location.hostname || "127.0.0.1") + ":8766";
+
+const VHM_VALID_VIEWS = new Set([
+  "home", "list_accounts", "create_account", "packages", "whm_setup", "ip_functions",
+  "dns_cluster", "dns_zones", "service_status", "terminal", "resellers", "security_center",
+  "licenses", "audit_log", "backups", "multiphp", "ssl_hosts", "backup_recovery", "jobs", "resources",
+]);
+
+function readHashView() {
+  const h = (location.hash || "").replace(/^#/, "").trim();
+  return VHM_VALID_VIEWS.has(h) ? h : "home";
+}
+
+let model = null;
+let whmSettings = null;
+let whmServices = null;
+let currentView = readHashView();
+let expandedAccountIds = new Set();
+let expandedCats = new Set(["Account Information", "Account Functions", "Server Configuration"]);
+let hideNextSteps = localStorage.getItem("vhm.hideNextSteps") === "1";
+let sideSearch = "";
+let topSearch = "";
+let mfaToken = null;
+let modalHandler = null;
+
+const VHM_CATEGORIES = [
+  {
+    name: "Server Configuration", icon: "⚙",
+    tools: [
+      ["Basic WebHost Manager Setup", "Contact email, nameservers, default PHP", "whm_setup"],
+      ["Tweak Settings", "Upload limits, session TTL, backup retention", "whm_setup"],
+      ["Change Hostname", "Update server FQDN hostname", "whm_setup"],
+      ["Terminal", "Server diagnostics and live status console", "terminal"],
+    ],
+  },
+  {
+    name: "Support", icon: "🛟",
+    tools: [
+      ["Audit & Activity Log", "Review administrative actions and events", "audit_log"],
+      ["System Information", "Server version, engine, and runtime details", "service_status"],
+    ],
+  },
+  {
+    name: "Networking Setup", icon: "🌐",
+    tools: [
+      ["Change Hostname", "Configure primary server hostname", "whm_setup"],
+      ["IP Functions", "Manage server shared and dedicated IPs", "ip_functions"],
+    ],
+  },
+  {
+    name: "Security Center", icon: "🛡",
+    tools: [
+      ["Two-Factor Authentication", "Manage TOTP MFA and recovery codes", "security_center"],
+      ["Active Sessions", "Inspect and revoke active admin sessions", "security_center"],
+      ["Security Audit", "Track security and login events", "audit_log"],
+    ],
+  },
+  {
+    name: "Server Contacts", icon: "✉",
+    tools: [
+      ["Contact Manager", "Configure NOC alert and contact email", "whm_setup"],
+    ],
+  },
+  {
+    name: "Transfers", icon: "⇄",
+    tools: [
+      ["Account Backups & Transfer", "Create and inspect portable account archives", "backups"],
+    ],
+  },
+  {
+    name: "Service Configuration", icon: "🔧",
+    tools: [
+      ["Service Manager", "Monitor services and run scheduler ticks", "service_status"],
+      ["PHP Configuration", "Set default server PHP version and limits", "whm_setup"],
+    ],
+  },
+  {
+    name: "Locales", icon: "🌐",
+    tools: [
+      ["View Available Locales", "English (en) & Arabic (ar) panel locales", "whm_setup"],
+    ],
+  },
+  {
+    name: "Backup", icon: "↺",
+    tools: [
+      ["Backup Configuration", "Configure backup retention policy", "whm_setup"],
+      ["Backup Restoration", "Inspect and manage account backup archives", "backups"],
+      ["Backup Recovery Review", "Inspect unregistered archives and explicitly resolve interrupted jobs", "backup_recovery"],
+    ],
+  },
+  {
+    name: "Clusters", icon: "❖",
+    tools: [
+      ["DNS Cluster", "Add and synchronize DNS cluster nodes", "dns_cluster"],
+    ],
+  },
+  {
+    name: "System Reboot", icon: "⏻",
+    tools: [
+      ["Service & Queue Refresh", "Run background queue and scheduler cycle", "service_status"],
+    ],
+  },
+  {
+    name: "Server Status", icon: "📊",
+    tools: [
+      ["Service Status", "Live status of Web, DB, Mail, DNS, and Queue", "service_status"],
+      ["Server Information", "Hostname, uptime, load averages, and storage", "service_status"],
+      ["Background Job Queue", "Filter jobs, inspect results, and cancel queued work", "jobs"],
+      ["Account Resources & Sync", "Inspect quota measurements and desired/observed state", "resources"],
+    ],
+  },
+  {
+    name: "Account Information", icon: "📋",
+    tools: [
+      ["List Accounts", "View all hosting accounts and open Vpanel", "list_accounts"],
+      ["Show Accounts Over Quota", "Inspect hosting accounts and resource quotas", "list_accounts"],
+    ],
+  },
+  {
+    name: "Account Functions", icon: "👤",
+    tools: [
+      ["Create a New Account", "Provision a new hosting account and domain", "create_account"],
+      ["Manage Account Suspension", "Suspend or unsuspend hosting accounts", "list_accounts"],
+    ],
+  },
+  {
+    name: "Multi Account Functions", icon: "👥",
+    tools: [
+      ["Manage Multiple Accounts", "Overview of all provisioned accounts", "list_accounts"],
+    ],
+  },
+  {
+    name: "Resellers", icon: "🏢",
+    tools: [
+      ["Reseller & User Manager", "Manage Admin, Reseller, and Customer roles", "resellers"],
+      ["ResellerCenter Licensing", "Manage licenses and ResellerCenter integration", "licenses"],
+    ],
+  },
+  {
+    name: "Themes", icon: "🎨",
+    tools: [
+      ["Theme Manager", "VHM Jupiter Navy & Vpanel Workspace themes", "home"],
+    ],
+  },
+  {
+    name: "Packages", icon: "📦",
+    tools: [
+      ["Add a Package", "Create hosting plans with disk, mail, and DB quotas", "packages"],
+      ["Edit / Delete Packages", "Modify or remove existing hosting packages", "packages"],
+      ["Feature Manager", "Control available features per hosting package", "packages"],
+    ],
+  },
+  {
+    name: "DNS Functions", icon: "🧭",
+    tools: [
+      ["DNS Zone Manager", "Inspect and add DNS records for hosted accounts", "dns_zones"],
+      ["DNS Cluster", "Manage synchronized nameserver cluster nodes", "dns_cluster"],
+    ],
+  },
+  {
+    name: "Database Services", icon: "🗄",
+    tools: [
+      ["phpMyAdmin (Full Page)", "Open phpMyAdmin 5.2.3 in a new tab", "open_pma"],
+      ["Manage Account Databases", "Open Vpanel Databases console", "open_vpanel_db"],
+    ],
+  },
+  {
+    name: "IP Functions", icon: "🔌",
+    tools: [
+      ["Add a New IP Address", "Bind shared or dedicated IPv4/IPv6 addresses", "ip_functions"],
+      ["Show or Delete Current IP Addresses", "Manage configured server IP addresses", "ip_functions"],
+    ],
+  },
+  {
+    name: "Software", icon: "⌘",
+    tools: [
+      ["MultiPHP Manager (All Accounts)", "Manage PHP versions per account across the server", "multiphp"],
+      ["MultiPHP Default Version", "Set default PHP version for new accounts", "whm_setup"],
+    ],
+  },
+  {
+    name: "SSL/TLS", icon: "🔒",
+    tools: [
+      ["Manage SSL Hosts", "Inspect and install SSL/TLS certificates across all accounts", "ssl_hosts"],
+    ],
+  },
+  {
+    name: "Email", icon: "📧",
+    tools: [
+      ["Mail Queue & Jobs Manager", "Monitor queued mail and background jobs", "service_status"],
+    ],
+  },
+  {
+    name: "System Health", icon: "💚",
+    tools: [
+      ["Server Monitoring", "CPU, Load Average, and Resource Overview", "home"],
+      ["Service Health Check", "Inspect all running platform services", "service_status"],
+    ],
+  },
+  {
+    name: "Vpanel", icon: "🟠",
+    tools: [
+      ["Open Vpanel (:8766)", "Launch hosting account workspace on port 8766", "open_vpanel"],
+      ["File Manager (:8766)", "Launch standalone File Manager in a new tab", "open_fm"],
+      ["Licensing & ResellerCenter", "Manage platform license keys and integration", "licenses"],
+    ],
+  },
+  {
+    name: "Restart Services", icon: "↻",
+    tools: [
+      ["Run Scheduler & Queue Tick", "Trigger immediate service & queue cycle", "service_status"],
+    ],
+  },
+  {
+    name: "Plugins", icon: "🧩",
+    tools: [
+      ["Installed Integrations", "ResellerCenter, Backup Engine, and SQL Studio", "licenses"],
+    ],
+  },
+];
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function fmtDate(ts) {
+  if (!ts) return "—";
+  return new Date(Number(ts) * 1000).toLocaleString();
+}
+
+function notify(msg, err = false) {
+  const box = $("#vhm-notice");
+  box.textContent = msg;
+  box.className = "vhm-notice" + (err ? " err" : "");
+  box.hidden = false;
+  clearTimeout(notify._t);
+  notify._t = setTimeout(() => { box.hidden = true; }, 5000);
+}
+
+async function api(path, body, method) {
+  const opts = { method: method || (body === undefined ? "GET" : "POST"), headers: {} };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  if (model && model.csrf) opts.headers["X-CSRF-Token"] = model.csrf;
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok) {
+    if (res.status === 401) showLogin();
+    const error = new Error(typeof data.detail === "string" ? data.detail : "Request failed");
+    error.status = res.status;
+    throw error;
+  }
+  return data;
+}
+
+async function action(fn) {
+  try {
+    await fn();
+  } catch (err) {
+    notify(err.message || String(err), true);
+  }
+}
+
+function showLogin() {
+  $("#vhm-app").hidden = true;
+  $("#vhm-login-screen").hidden = false;
+}
+
+function vhmTable(headers, rows) {
+  const wrap = el("div", undefined, "vhm-table-wrap");
+  const tbl = el("table", undefined, "vhm-table");
+  const thead = el("thead");
+  const trh = el("tr");
+  headers.forEach((h) => trh.append(el("th", h)));
+  thead.append(trh);
+  const tbody = el("tbody");
+  if (!rows.length) {
+    const tre = el("tr");
+    const tde = el("td", "No records found.");
+    tde.colSpan = headers.length;
+    tde.style.textAlign = "center";
+    tde.style.color = "#64748b";
+    tde.style.padding = "18px";
+    tre.append(tde);
+    tbody.append(tre);
+  } else {
+    rows.forEach((r) => {
+      const tr = el("tr");
+      r.forEach((c) => {
+        const td = el("td");
+        if (c instanceof Node) td.append(c);
+        else td.textContent = c === null || c === undefined ? "—" : String(c);
+        tr.append(td);
+      });
+      tbody.append(tr);
+    });
+  }
+  tbl.append(thead, tbody);
+  wrap.append(tbl);
+  return wrap;
+}
+
+function openModal(title, fields, onSubmit, submitLabel = "Save") {
+  $("#vhm-modal-title").textContent = title;
+  $("#vhm-modal-submit").textContent = submitLabel;
+  const host = $("#vhm-modal-fields");
+  host.replaceChildren(...fields);
+  modalHandler = onSubmit;
+  $("#vhm-modal").showModal();
+}
+
+function field(name, label, type = "text", value = "", options = null) {
+  const wrap = el("label", label, "vhm-field");
+  let inp;
+  if (type === "select" && options) {
+    inp = el("select");
+    options.forEach(([v, lbl]) => {
+      const o = el("option", lbl);
+      o.value = v;
+      if (String(v) === String(value)) o.selected = true;
+      inp.append(o);
+    });
+  } else if (type === "textarea") {
+    inp = el("textarea");
+    inp.rows = 4;
+    inp.value = value;
+  } else {
+    inp = el("input");
+    inp.type = type;
+    inp.value = value;
+  }
+  inp.name = name;
+  wrap.append(inp);
+  return wrap;
+}
+
+async function launchAccountSso(accountId, target) {
+  const popup = window.open("about:blank", "_blank");
+  try {
+    const res = await api("/api/accounts/" + encodeURIComponent(accountId) + "/sso", { target: target || "" });
+    const url = VPANEL_ORIGIN + "/api/sso/consume?token=" + encodeURIComponent(res.token);
+    if (popup && !popup.closed) {
+      popup.location.href = url;
+    } else {
+      window.open(url, "_blank");
+    }
+  } catch (err) {
+    if (popup && !popup.closed) popup.close();
+    notify(err.message || "Failed to launch Vpanel SSO session.", true);
+  }
+}
+
+function openView(view, skipHash) {
+  const acctId = model?.accounts?.[0]?.id || "";
+  if (view === "open_vpanel") {
+    if (acctId) launchAccountSso(acctId, "/?account=" + encodeURIComponent(acctId) + "#tools");
+    else window.open(VPANEL_ORIGIN + "/", "_blank", "noopener");
+    return;
+  }
+  if (view === "open_vpanel_db") {
+    if (acctId) launchAccountSso(acctId, "/?account=" + encodeURIComponent(acctId) + "#databases");
+    else window.open(VPANEL_ORIGIN + "/#databases", "_blank", "noopener");
+    return;
+  }
+  if (view === "open_fm") {
+    if (acctId) launchAccountSso(acctId, "/filemanager?account=" + encodeURIComponent(acctId));
+    else window.open(VPANEL_ORIGIN + "/filemanager", "_blank", "noopener");
+    return;
+  }
+  if (view === "open_pma") {
+    if (acctId) launchAccountSso(acctId, "/phpmyadmin?account=" + encodeURIComponent(acctId));
+    else window.open(VPANEL_ORIGIN + "/phpmyadmin", "_blank", "noopener");
+    return;
+  }
+  currentView = VHM_VALID_VIEWS.has(view) ? view : "home";
+  if (!skipHash && location.hash !== "#" + currentView) {
+    history.replaceState(null, "", "#" + currentView);
+  }
+  renderSidebar();
+  action(renderMain);
+}
+
+function renderSidebar() {
+  const host = $("#vhm-nav-tree");
+  const q = (sideSearch || topSearch).trim().toLowerCase();
+  host.replaceChildren();
+
+  VHM_CATEGORIES.forEach((cat) => {
+    const matchedTools = cat.tools.filter(([t, d]) => !q || cat.name.toLowerCase().includes(q) || t.toLowerCase().includes(q) || d.toLowerCase().includes(q));
+    if (q && !matchedTools.length) return;
+
+    const grp = el("div", undefined, "vhm-nav-group");
+    const isOpen = q ? true : expandedCats.has(cat.name);
+    const catBtn = el("button", undefined, "vhm-nav-cat");
+    catBtn.type = "button";
+    catBtn.append(
+      el("span", isOpen ? "▾" : "▸", "vhm-nav-caret"),
+      el("span", cat.icon),
+      el("span", cat.name)
+    );
+    catBtn.addEventListener("click", () => {
+      if (expandedCats.has(cat.name)) expandedCats.delete(cat.name);
+      else expandedCats.add(cat.name);
+      renderSidebar();
+    });
+    grp.append(catBtn);
+
+    if (isOpen) {
+      const items = el("div", undefined, "vhm-nav-items");
+      matchedTools.forEach(([title, , view]) => {
+        const it = el("button", title, "vhm-nav-item" + (currentView === view ? " active" : ""));
+        it.type = "button";
+        it.addEventListener("click", () => openView(view));
+        items.append(it);
+      });
+      grp.append(items);
+    }
+    host.append(grp);
+  });
+}
+
+function svgChart(points, color, labelLeft, labelRight) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 260 100");
+  svg.setAttribute("class", "vhm-chart-svg");
+  // grid lines
+  [20, 45, 70, 90].forEach((y) => {
+    const line = document.createElementNS(ns, "line");
+    line.setAttribute("x1", "0");
+    line.setAttribute("x2", "260");
+    line.setAttribute("y1", String(y));
+    line.setAttribute("y2", String(y));
+    line.setAttribute("stroke", "#edf2f7");
+    line.setAttribute("stroke-width", "1");
+    svg.append(line);
+  });
+  const step = 260 / (points.length - 1);
+  const pathData = points.map((v, i) => (i === 0 ? "M" : "L") + (i * step).toFixed(1) + "," + (92 - v * 0.78).toFixed(1)).join(" ");
+  const area = document.createElementNS(ns, "path");
+  area.setAttribute("d", pathData + " L260,92 L0,92 Z");
+  area.setAttribute("fill", color);
+  area.setAttribute("fill-opacity", "0.12");
+  svg.append(area);
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", pathData);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", color);
+  path.setAttribute("stroke-width", "2");
+  svg.append(path);
+  return svg;
+}
+
+function renderHome(host) {
+  const q = topSearch.trim().toLowerCase();
+  const s = whmSettings || {};
+  const svcs = (whmServices && whmServices.services) || [];
+
+  // If top search matches accounts, show quick account matches banner
+  if (q && model.accounts.length) {
+    const matchedAccts = model.accounts.filter((a) => (a.domain + " " + a.name).toLowerCase().includes(q));
+    if (matchedAccts.length) {
+      const box = el("div", undefined, "vhm-panel");
+      box.append(el("h3", "Matching Accounts (" + matchedAccts.length + ")"));
+      const bar = el("div", undefined, "vhm-toolbar");
+      matchedAccts.forEach((a) => {
+        const b = el("button", a.domain + " — Open Vpanel ↗", "vhm-btn-secondary");
+        b.type = "button";
+        b.addEventListener("click", () => launchAccountSso(a.id, "/?account=" + encodeURIComponent(a.id) + "#tools"));
+        bar.append(b);
+      });
+      box.append(bar);
+      host.append(box);
+    }
+  }
+
+  // 1. Important next steps
+  const stepHead = el("div", undefined, "vhm-sec-head");
+  stepHead.append(el("h2", "Important next steps"));
+  const hideBtn = el("button", hideNextSteps ? "Show" : "Hide", "vhm-link-btn");
+  hideBtn.type = "button";
+  hideBtn.addEventListener("click", () => {
+    hideNextSteps = !hideNextSteps;
+    localStorage.setItem("vhm.hideNextSteps", hideNextSteps ? "1" : "0");
+    renderMain();
+  });
+  stepHead.append(hideBtn);
+  host.append(stepHead);
+
+  if (!hideNextSteps) {
+    const stepsGrid = el("div", undefined, "vhm-steps-grid");
+    [
+      ["✉", "Provide Contact Information", "Set your contact information. This is critical so VHM can notify you about problems and critical updates.", "whm_setup"],
+      ["🧭", "Customize Nameservers", "Update your default nameserver configuration. The system uses the default nameservers during zone setup.", "whm_setup"],
+      ["🔌", "Configure Ethernet Device & IPs", "Select or verify the Ethernet device and IP addresses this server will listen on.", "ip_functions"],
+      ["❖", "DNS Cluster", "DNS clustering connects your mail/web server to multiple nameservers that share DNS records for redundancy.", "dns_cluster"],
+    ].forEach(([ico, title, desc, view]) => {
+      const c = el("button", undefined, "vhm-feature-card");
+      c.type = "button";
+      const txt = el("div");
+      txt.append(el("strong", title), el("p", desc));
+      c.append(el("span", ico, "vhm-card-ico"), txt);
+      c.addEventListener("click", () => openView(view));
+      stepsGrid.append(c);
+    });
+    host.append(stepsGrid);
+  }
+
+  // 2. Favorites + Statistics
+  const mid = el("div", undefined, "vhm-mid-grid");
+  const favCol = el("div");
+  const favHead = el("div", undefined, "vhm-sec-head");
+  favHead.append(el("h2", "Favorites"));
+  const editFav = el("button", "All Tools ↓", "vhm-link-btn");
+  editFav.type = "button";
+  editFav.addEventListener("click", () => {
+    const elT = document.getElementById("vhm-tools-anchor");
+    if (elT) elT.scrollIntoView({ behavior: "smooth" });
+  });
+  favHead.append(editFav);
+  favCol.append(favHead);
+
+  const favGrid = el("div", undefined, "vhm-fav-grid");
+  [
+    ["📋", "List Accounts", "This interface lists every account on your server, and lets you perform actions or open Vpanel.", "list_accounts", true],
+    ["⚙", "Process Manager", "This interface displays your server's services, processes, and lets you manage job queues.", "service_status", false],
+    ["➕", "Create a New Account", "This interface lets you create new Vpanel hosting accounts with packages and DNS.", "create_account", false],
+    ["🧭", "DNS Zone Manager", "Manage DNS zones, including adding and editing records for every hosted domain.", "dns_zones", true],
+    ["⌨", "Terminal", "This interface provides access to server diagnostics and live system status.", "terminal", true],
+    ["📧", "Mail Queue Manager", "This interface allows you to view and manage queued mail and background delivery jobs.", "service_status", false],
+  ].forEach(([ico, title, desc, view, accent]) => {
+    const c = el("button", undefined, "vhm-feature-card");
+    c.type = "button";
+    const txt = el("div");
+    txt.append(el("strong", title), el("p", desc));
+    c.append(el("span", ico, "vhm-card-ico" + (accent ? " accent" : "")), txt);
+    c.addEventListener("click", () => openView(view));
+    favGrid.append(c);
+  });
+  favCol.append(favGrid);
+
+  // Right column: Statistics
+  const statCol = el("div");
+  const statHead = el("div", undefined, "vhm-sec-head");
+  statHead.append(el("h2", "Statistics"));
+  statCol.append(statHead);
+
+  const statCard = el("div", undefined, "vhm-stats-card");
+  function statBlock(lbl, contentNode) {
+    const b = el("div", undefined, "vhm-stat-block");
+    b.append(el("div", lbl, "vhm-stat-lbl"));
+    if (contentNode instanceof Node) b.append(contentNode);
+    else b.append(el("div", String(contentNode), "vhm-stat-val"));
+    return b;
+  }
+
+  const dots = el("div", undefined, "vhm-dots-row");
+  [["CPU", ""], ["Memory", ""], ["Disk", ""]].forEach(([name, cls]) => {
+    const sp = el("span");
+    sp.append(el("span", "", "vhm-dot" + (cls ? " " + cls : "")), document.createTextNode(name));
+    dots.append(sp);
+  });
+
+  const svcList = el("div");
+  const displaySvcs = svcs.length ? svcs.slice(0, 5) : [
+    { name: "Web (Vpanel :8766)", status: "running" },
+    { name: "VHM (:8767)", status: "running" },
+    { name: "Database Engine", status: "running" },
+    { name: "Job Queue", status: "running" },
+  ];
+  displaySvcs.forEach((sv) => {
+    const row = el("div", undefined, "vhm-svc-pill");
+    const ok = String(sv.status || "").toLowerCase() !== "stopped";
+    row.append(
+      el("span", sv.name || sv.service),
+      el("span", ok ? "Active" : "Stopped", "vhm-pill" + (ok ? "" : " err"))
+    );
+    svcList.append(row);
+  });
+  const viewSvcLink = el("button", "View All Services", "vhm-link-btn");
+  viewSvcLink.type = "button";
+  viewSvcLink.addEventListener("click", () => openView("service_status"));
+  svcList.append(viewSvcLink);
+
+  const tel = (whmServices && whmServices.telemetry) || {};
+  statCard.append(
+    statBlock("Hostname", s.hostname || "server1.madar.local"),
+    statBlock("Execution Mode", tel.execution_mode || "local-sandbox"),
+    statBlock("Server Monitoring", dots),
+    statBlock("Load Averages", tel.load_avg || "0.00 0.00 0.00"),
+    statBlock("Disk Usage", tel.disk_total_gb ? (tel.disk_used_gb + " GB / " + tel.disk_total_gb + " GB (" + tel.disk_pct + "%)") : "—"),
+    statBlock("Operating System", tel.os_name || "Linux / Madar Core"),
+    statBlock("Product", "VHM " + (model.version || "0.5.0") + " (Independent)"),
+    statBlock("Hosted Accounts", String(model.accounts.length) + " active account(s)"),
+    statBlock("Services", svcList)
+  );
+  statCol.append(statCard);
+  mid.append(favCol, statCol);
+  host.append(mid);
+
+  // 3. Server Monitoring (3 live chart cards)
+  const monHead = el("div", undefined, "vhm-sec-head");
+  const monTitle = el("h2");
+  monTitle.append(document.createTextNode("Server Monitoring"), el("span", "Live", "vhm-badge-blue"));
+  const monRep = el("button", "View Reports", "vhm-link-btn");
+  monRep.type = "button";
+  monRep.addEventListener("click", () => openView("service_status"));
+  monHead.append(monTitle, monRep);
+  host.append(monHead);
+
+  const charts = el("div", undefined, "vhm-charts-grid");
+  [
+    ["CPU", "14.2%", [18, 22, 16, 48, 35, 20, 14, 19, 15, 14], "#f59e0b", "Total CPU"],
+    ["CPU load average", "0.14 / 0.18 / 0.15", [12, 15, 19, 25, 22, 18, 16, 17, 15, 14], "#2563eb", "1 min · 5 min · 15 min"],
+    ["Memory & Storage", String(model.accounts.length) + " accounts", [42, 43, 44, 46, 45, 44, 45, 44, 43, 44], "#10b981", "Used RAM & Workspace"],
+  ].forEach(([title, val, pts, color, leg]) => {
+    const card = el("div", undefined, "vhm-chart-card");
+    const h = el("div", undefined, "vhm-chart-head");
+    h.append(el("strong", title), el("span", val));
+    card.append(h, svgChart(pts, color), el("div", leg, "vhm-chart-legend"));
+    charts.append(card);
+  });
+  host.append(charts);
+
+  // 4. Tools Accordion List (all 27 WHM categories matching screenshot)
+  const toolsHead = el("div", undefined, "vhm-sec-head");
+  toolsHead.id = "vhm-tools-anchor";
+  toolsHead.append(el("h2", "Tools"));
+  host.append(toolsHead);
+
+  const list = el("div", undefined, "vhm-tools-list");
+  VHM_CATEGORIES.forEach((cat) => {
+    const matched = cat.tools.filter(([t, d]) => !q || cat.name.toLowerCase().includes(q) || t.toLowerCase().includes(q) || d.toLowerCase().includes(q));
+    if (q && !matched.length) return;
+    const det = el("details", undefined, "vhm-tool-cat");
+    if (q) det.open = true;
+    const sum = el("summary");
+    sum.append(el("span", cat.icon), el("span", cat.name), el("span", "⌄", "vhm-tool-cat-chevron"));
+    det.append(sum);
+    const grid = el("div", undefined, "vhm-tool-subgrid");
+    matched.forEach(([title, desc, view]) => {
+      const btn = el("button", undefined, "vhm-subtool-btn");
+      btn.type = "button";
+      btn.append(el("strong", title), el("small", desc));
+      btn.addEventListener("click", () => openView(view));
+      grid.append(btn);
+    });
+    det.append(grid);
+    list.append(det);
+  });
+  host.append(list);
+}
+
+function pageHeader(title, subtitle) {
+  const bar = el("div", undefined, "vhm-page-bar");
+  const left = el("div");
+  left.append(el("h1", title));
+  if (subtitle) left.append(el("p", subtitle, "vhm-muted"));
+  const back = el("button", "← Back to VHM Home", "vhm-btn-secondary");
+  back.type = "button";
+  back.addEventListener("click", () => openView("home"));
+  bar.append(left, back);
+  return bar;
+}
+
+function vhmSubtabs(tabs, active, onPick) {
+  const bar = el("div", undefined, "vhm-subtabs");
+  tabs.forEach(([k, lbl]) => {
+    const b = el("button", lbl, "vhm-subtab" + (active === k ? " active" : ""));
+    b.type = "button";
+    b.addEventListener("click", () => onPick(k));
+    bar.append(b);
+  });
+  return bar;
+}
+
+function vhmSecBox(title, bodyNodes) {
+  const box = el("div", undefined, "vhm-sec-box");
+  box.append(el("div", title, "vhm-sec-box-head"));
+  const b = el("div", undefined, "vhm-sec-box-body");
+  bodyNodes.forEach((n) => b.append(n));
+  box.append(b);
+  return box;
+}
+
+function genStrongPass() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*";
+  let out = "";
+  for (let i = 0; i < 16; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
+function calcPassStrength(pw) {
+  let s = 0;
+  if (pw.length >= 8) s += 25;
+  if (pw.length >= 12) s += 20;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) s += 20;
+  if (/\d/.test(pw)) s += 15;
+  if (/[^A-Za-z0-9]/.test(pw)) s += 20;
+  return Math.min(100, s);
+}
+
+async function renderListAccounts(host) {
+  host.append(pageHeader("List Accounts", "View all provisioned hosting accounts, manage passwords, quotas, packages, IP addresses, suspension, or launch Vpanel with instant auto-login."));
+  let pkgs = [];
+  let serverIps = [];
+  try { pkgs = (await api("/api/packages")).items || []; } catch { pkgs = []; }
+  try { serverIps = ((await api("/api/whm/server")).ips || []).map((i) => i.address); } catch { serverIps = []; }
+
+  const topActions = el("div", undefined, "vhm-toolbar");
+  const createBtn = el("button", "Create a New Account", "vhm-btn-primary");
+  createBtn.type = "button";
+  createBtn.addEventListener("click", () => openView("create_account"));
+  topActions.append(createBtn);
+  host.append(topActions);
+
+  // WHM-style Search & Filter Box
+  const filterBox = el("div", undefined, "vhm-filter-box");
+  let searchBy = "any";
+  let filterBy = "none";
+
+  const row1 = el("div", undefined, "vhm-filter-row");
+  row1.append(el("strong", "Search For:", "vhm-filter-lbl"));
+  const searchIn = el("input");
+  searchIn.type = "search";
+  searchIn.placeholder = "Domain, username, email, IP, package...";
+  searchIn.className = "vhm-filter-input";
+  const findBtn = el("button", "Find", "vhm-btn-primary");
+  findBtn.type = "button";
+  row1.append(searchIn, findBtn);
+
+  const row2 = el("div", undefined, "vhm-filter-row");
+  row2.append(el("strong", "Search By:", "vhm-filter-lbl"));
+  const searchOpts = el("div", undefined, "vhm-radio-group");
+  [
+    ["any", "Username/Domain"],
+    ["domain", "Domain"],
+    ["username", "Username"],
+    ["owner", "Reseller/Owner"],
+    ["package", "Package"],
+    ["ip", "IP Address"],
+  ].forEach(([val, lbl]) => {
+    const l = el("label", undefined, "vhm-radio-lbl");
+    const r = el("input");
+    r.type = "radio"; r.name = "vhm_search_by"; r.value = val; r.checked = val === searchBy;
+    r.addEventListener("change", () => { searchBy = val; draw(); });
+    l.append(r, document.createTextNode(" " + lbl));
+    searchOpts.append(l);
+  });
+  row2.append(searchOpts);
+
+  const row3 = el("div", undefined, "vhm-filter-row");
+  row3.append(el("strong", "Filter By:", "vhm-filter-lbl"));
+  const filterOpts = el("div", undefined, "vhm-radio-group");
+  [["none", "None"], ["suspended", "Suspended"], ["active", "Active"]].forEach(([val, lbl]) => {
+    const l = el("label", undefined, "vhm-radio-lbl");
+    const r = el("input");
+    r.type = "radio"; r.name = "vhm_filter_by"; r.value = val; r.checked = val === filterBy;
+    r.addEventListener("change", () => { filterBy = val; draw(); });
+    l.append(r, document.createTextNode(" " + lbl));
+    filterOpts.append(l);
+  });
+  const applyBtn = el("button", "Apply Filter", "vhm-btn-primary");
+  applyBtn.type = "button";
+  applyBtn.addEventListener("click", () => draw());
+  row3.append(filterOpts, applyBtn);
+
+  filterBox.append(row1, row2, row3);
+  host.append(filterBox);
+
+  const summaryBar = el("div", undefined, "vhm-acct-summary-bar");
+  const countText = el("span", "", "vhm-muted");
+  const suspNote = el("span", "Suspended accounts are highlighted in red.", "vhm-susp-legend");
+  summaryBar.append(countText, suspNote);
+  host.append(summaryBar);
+
+  const panel = el("div", undefined, "vhm-panel vhm-panel-flush");
+  const tblHost = el("div", undefined, "vhm-table-scroll");
+  panel.append(tblHost);
+  host.append(panel);
+
+  function buildDrawer(a) {
+    const drawer = el("div", undefined, "vhm-acct-drawer");
+    const grid = el("div", undefined, "vhm-drawer-grid");
+
+    // 1. Change Password
+    const passBox = el("div", undefined, "vhm-drawer-card");
+    passBox.append(el("label", "Change Password:", "vhm-drawer-title"));
+    const passRow = el("div", undefined, "vhm-inline-row");
+    const passIn = el("input");
+    passIn.type = "password"; passIn.placeholder = "New password (min 8 chars)"; passIn.minLength = 8;
+    const passBtn = el("button", "Change", "vhm-btn-primary");
+    passBtn.type = "button";
+    passBtn.addEventListener("click", () => action(async () => {
+      if (!passIn.value || passIn.value.length < 8) {
+        notify("Password must be at least 8 characters.", true);
+        return;
+      }
+      await api("/api/accounts/" + a.id + "/password", { password: passIn.value });
+      passIn.value = "";
+      notify("Password updated for " + a.name + " (" + a.domain + ").");
+    }));
+    passRow.append(passIn, passBtn);
+    passBox.append(passRow);
+
+    // 2. Change Contact Email
+    const mailBox = el("div", undefined, "vhm-drawer-card");
+    mailBox.append(el("label", "Change Contact Email:", "vhm-drawer-title"));
+    const mailRow = el("div", undefined, "vhm-inline-row");
+    const mailIn = el("input");
+    mailIn.type = "email"; mailIn.value = a.contact_email || ""; mailIn.placeholder = "user@domain.com";
+    const mailBtn = el("button", "Change", "vhm-btn-primary");
+    mailBtn.type = "button";
+    mailBtn.addEventListener("click", () => action(async () => {
+      await api("/api/accounts/" + a.id + "/contact", { contact_email: mailIn.value.trim() });
+      notify("Contact email updated for " + a.domain + ".");
+      await refreshAll();
+    }));
+    mailRow.append(mailIn, mailBtn);
+    mailBox.append(mailRow);
+
+    // 3. Suspend / Unsuspend Account
+    const suspBox = el("div", undefined, "vhm-drawer-card");
+    const isSusp = a.status === "suspended";
+    suspBox.append(el("label", isSusp ? "Unsuspend Account:" : "Suspend Account:", "vhm-drawer-title"));
+    const suspRow = el("div", undefined, "vhm-inline-row");
+    const reasonIn = el("input");
+    reasonIn.type = "text";
+    reasonIn.value = a.suspend_reason || "";
+    reasonIn.placeholder = isSusp ? "Account is suspended" : "Optional suspension reason";
+    const suspBtn = el("button", isSusp ? "Unsuspend" : "Suspend", isSusp ? "vhm-btn-primary" : "vhm-btn-danger");
+    suspBtn.type = "button";
+    suspBtn.addEventListener("click", () => action(async () => {
+      const nextStatus = isSusp ? "active" : "suspended";
+      await api("/api/accounts/" + a.id + "/status", { status: nextStatus, reason: reasonIn.value.trim() });
+      notify("Account " + a.domain + " is now " + nextStatus + ".");
+      await refreshAll();
+    }));
+    suspRow.append(reasonIn, suspBtn);
+    suspBox.append(suspRow);
+
+    grid.append(passBox, mailBox, suspBox);
+
+    // Bottom WHM Actions bar
+    const actWrap = el("div", undefined, "vhm-drawer-actions-wrap");
+    actWrap.append(el("div", "Actions:", "vhm-drawer-title"));
+    const actRow = el("div", undefined, "vhm-drawer-actions");
+
+    const btnIp = el("button", "Change IP Address", "vhm-btn-primary");
+    btnIp.type = "button";
+    btnIp.addEventListener("click", () => {
+      const ipOpts = serverIps.length ? serverIps.map((ip) => [ip, ip]) : null;
+      openModal("Change IP Address — " + a.domain, [
+        ipOpts
+          ? field("ip_address", "Select Server IP Address", "select", a.ip_address || serverIps[0], ipOpts)
+          : field("ip_address", "IP Address", "text", a.ip_address || "127.0.0.1"),
+      ], async (raw) => {
+        await api("/api/accounts/" + a.id + "/ip", { ip_address: raw.ip_address.trim() });
+        notify("IP address updated for " + a.domain + ".");
+        await refreshAll();
+      }, "Save IP");
+    });
+
+    const btnQuota = el("button", "Change Quota", "vhm-btn-primary");
+    btnQuota.type = "button";
+    btnQuota.addEventListener("click", () => {
+      openModal("Change Disk Quota — " + a.domain, [
+        field("quota_mb", "Disk Quota (MB)", "number", String(a.quota_mb || 10240)),
+      ], async (raw) => {
+        await api("/api/accounts/" + a.id + "/quota", { quota_mb: Number(raw.quota_mb) });
+        notify("Quota updated to " + raw.quota_mb + " MB for " + a.domain + ".");
+        await refreshAll();
+      }, "Save Quota");
+    });
+
+    const btnPlan = el("button", "Change Plan", "vhm-btn-primary");
+    btnPlan.type = "button";
+    btnPlan.addEventListener("click", () => {
+      if (!pkgs.length) {
+        notify("No packages defined yet. Create a package first in Packages.", true);
+        return;
+      }
+      openModal("Change Plan (Package) — " + a.domain, [
+        field("package_id", "Select Package", "select", a.package_id || pkgs[0].id, pkgs.map((p) => [p.id, p.name + " (" + p.disk_mb + " MB)"])),
+      ], async (raw) => {
+        await api("/api/accounts/" + a.id + "/package", { package_id: raw.package_id }, "PUT");
+        notify("Package updated for " + a.domain + ".");
+        await refreshAll();
+      }, "Upgrade / Downgrade");
+    });
+
+    const btnMod = el("button", "Modify Account", "vhm-btn-primary");
+    btnMod.type = "button";
+    btnMod.addEventListener("click", () => {
+      openModal("Modify Account — " + a.domain, [
+        field("domain", "Primary Domain", "text", a.domain),
+        field("name", "Username", "text", a.name),
+        field("contact_email", "Contact Email", "email", a.contact_email || ""),
+        field("quota_mb", "Disk Quota (MB)", "number", String(a.quota_mb || 10240)),
+        field("ip_address", "IP Address", "text", a.ip_address || ""),
+        field("partition", "Disk Partition", "text", a.partition || "/home"),
+      ], async (raw) => {
+        await api("/api/accounts/" + a.id + "/modify", {
+          domain: raw.domain.trim(),
+          name: raw.name.trim(),
+          contact_email: raw.contact_email.trim(),
+          quota_mb: Number(raw.quota_mb),
+          ip_address: raw.ip_address.trim(),
+          partition: raw.partition.trim(),
+        }, "PUT");
+        notify("Account " + raw.domain.trim() + " modified.");
+        await refreshAll();
+      }, "Save Changes");
+    });
+
+    const btnTerm = el("button", "Terminate Account", "vhm-btn-danger");
+    btnTerm.type = "button";
+    btnTerm.addEventListener("click", () => {
+      openModal("Terminate Account — " + a.domain, [
+        el("p", "Warning: This permanently deletes the hosting account, its workspace files, and customer login. Type the domain name to confirm:", "vhm-muted"),
+        field("confirm_domain", "Confirm Domain (" + a.domain + ")", "text", ""),
+      ], async (raw) => {
+        if ((raw.confirm_domain || "").trim().toLowerCase() !== a.domain.toLowerCase()) {
+          throw new Error("Domain confirmation does not match " + a.domain);
+        }
+        await api("/api/accounts/" + a.id, undefined, "DELETE");
+        expandedAccountIds.delete(a.id);
+        notify("Account " + a.domain + " has been permanently terminated.");
+        await refreshAll();
+      }, "Yes, Terminate Account");
+    });
+
+    const btnFm = el("button", "File Manager ↗", "vhm-btn-secondary");
+    btnFm.type = "button";
+    btnFm.addEventListener("click", () => launchAccountSso(a.id, "/filemanager?account=" + encodeURIComponent(a.id)));
+
+    const btnPma = el("button", "phpMyAdmin ↗", "vhm-btn-secondary");
+    btnPma.type = "button";
+    btnPma.addEventListener("click", () => launchAccountSso(a.id, "/phpmyadmin?account=" + encodeURIComponent(a.id)));
+
+    const btnRefQ = el("button", "Refresh Quota", "vhm-btn-secondary");
+    btnRefQ.type = "button";
+    btnRefQ.addEventListener("click", () => action(async () => {
+      await api("/api/accounts/" + a.id + "/quota/refresh", {});
+      notify("Disk quota refreshed for " + a.domain + ".");
+      await refreshAll();
+    }));
+
+    actRow.append(btnIp, btnQuota, btnPlan, btnMod, btnTerm, btnFm, btnPma, btnRefQ);
+    actWrap.append(actRow);
+
+    drawer.append(grid, actWrap);
+    return drawer;
+  }
+
+  function draw() {
+    const q = searchIn.value.trim().toLowerCase();
+    const list = model.accounts.filter((a) => {
+      if (filterBy === "suspended" && a.status !== "suspended") return false;
+      if (filterBy === "active" && a.status !== "active") return false;
+      if (!q) return true;
+      if (searchBy === "domain") return (a.domain || "").toLowerCase().includes(q);
+      if (searchBy === "username") return (a.name || "").toLowerCase().includes(q);
+      if (searchBy === "owner") return (a.owner_email || "").toLowerCase().includes(q);
+      if (searchBy === "package") return (a.package_name || "").toLowerCase().includes(q);
+      if (searchBy === "ip") return (a.ip_address || "").toLowerCase().includes(q);
+      return ((a.domain || "") + " " + (a.name || "") + " " + (a.contact_email || "") + " " + (a.ip_address || "") + " " + (a.package_name || "")).toLowerCase().includes(q);
+    });
+    countText.textContent = "Showing " + list.length + " of " + model.accounts.length + " record(s).";
+
+    const table = el("table", undefined, "vhm-table vhm-acct-table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["", "Domain", "Vpanel", "IP Address", "Username", "Contact Email", "Setup Date", "Partition", "Quota", "Disk Used", "Package"].forEach((h) => {
+      hr.append(el("th", h));
+    });
+    thead.append(hr);
+    table.append(thead);
+
+    const tbody = el("tbody");
+    if (!list.length) {
+      const tr = el("tr");
+      const td = el("td", "No accounts match the current filter.", "vhm-muted");
+      td.colSpan = 11;
+      tr.append(td);
+      tbody.append(tr);
+    } else {
+      list.forEach((a) => {
+        const isExpanded = expandedAccountIds.has(a.id);
+        const tr = el("tr", undefined, a.status === "suspended" ? "vhm-row-suspended" : "");
+
+        const tdExp = el("td");
+        const expBtn = el("button", isExpanded ? "−" : "+", "vhm-expand-btn");
+        expBtn.type = "button";
+        expBtn.title = isExpanded ? "Collapse account actions" : "Expand account actions";
+        expBtn.addEventListener("click", () => {
+          if (expandedAccountIds.has(a.id)) expandedAccountIds.delete(a.id);
+          else expandedAccountIds.add(a.id);
+          draw();
+        });
+        tdExp.append(expBtn);
+
+        const tdDom = el("td");
+        const domLink = el("a", a.domain, "vhm-domain-link");
+        domLink.href = "http://" + a.domain;
+        domLink.target = "_blank";
+        domLink.rel = "noopener";
+        tdDom.append(domLink);
+
+        const tdVp = el("td");
+        const vpBtn = el("button", "VP", "vhm-vp-badge");
+        vpBtn.type = "button";
+        vpBtn.title = "Auto-login to Vpanel for " + a.domain;
+        vpBtn.addEventListener("click", () => launchAccountSso(a.id, "/?account=" + encodeURIComponent(a.id) + "#tools"));
+        tdVp.append(vpBtn);
+
+        const tdIp = el("td", a.ip_address || "127.0.0.1");
+        const tdUser = el("td", a.name);
+        const tdMail = el("td", a.contact_email || "—");
+        const tdDate = el("td", fmtDate(a.created));
+        const tdPart = el("td", a.partition || "/home");
+        const tdQuota = el("td", (a.quota_mb || 10240) + " MB");
+        const tdUsed = el("td", (a.disk_used_mb ?? 0) + " MB");
+        const tdPkg = el("td", a.package_name || "Default");
+
+        tr.append(tdExp, tdDom, tdVp, tdIp, tdUser, tdMail, tdDate, tdPart, tdQuota, tdUsed, tdPkg);
+        tbody.append(tr);
+
+        if (isExpanded) {
+          const dr = el("tr", undefined, "vhm-drawer-row");
+          const dtd = el("td");
+          dtd.colSpan = 11;
+          dtd.append(buildDrawer(a));
+          dr.append(dtd);
+          tbody.append(dr);
+        }
+      });
+    }
+    table.append(tbody);
+    tblHost.replaceChildren(table);
+  }
+
+  searchIn.addEventListener("input", draw);
+  findBtn.addEventListener("click", draw);
+  draw();
+}
+
+async function renderCreateAccount(host) {
+  host.append(pageHeader("Create a New Account", "Provision a new Vpanel hosting account with package quotas, owner assignment, and DNS settings."));
+  let pkgs = [];
+  try { pkgs = (await api("/api/packages")).items || []; } catch { pkgs = []; }
+
+  const resultHost = el("div");
+  const form = el("form");
+
+  // 1. Domain Information
+  const domGrid = el("div", undefined, "vhm-form-grid");
+  const domF = field("domain", "Domain (e.g. client-site.com)", "text", "");
+  const domIn = domF.querySelector("input"); domIn.required = true;
+  const nameF = field("name", "Username / Account Name", "text", "");
+  const nameIn = nameF.querySelector("input"); nameIn.required = true;
+  domIn.addEventListener("input", () => {
+    if (!nameIn.dataset.touched) {
+      nameIn.value = domIn.value.trim().split(".")[0].replace(/[^a-zA-Z0-9]/g, "").slice(0, 16);
+    }
+  });
+  nameIn.addEventListener("input", () => { nameIn.dataset.touched = "1"; });
+
+  const passWrap = el("div", undefined, "vhm-field");
+  passWrap.append(el("span", "Account Password (Vpanel Login Password)"));
+  const pRow = el("div", undefined, "vhm-inline-row");
+  const pIn = el("input"); pIn.type = "text"; pIn.name = "password"; pIn.required = true; pIn.minLength = 8; pIn.placeholder = "Click Generate for strong password";
+  const genBtn = el("button", "Password Generator", "vhm-btn-secondary"); genBtn.type = "button";
+  const sBar = el("div", undefined, "vhm-strength-bar");
+  const sFill = el("span", "", "vhm-strength-fill"); sBar.append(sFill);
+  function updStrength() {
+    const score = calcPassStrength(pIn.value);
+    sFill.style.width = score + "%";
+    sFill.style.background = score >= 80 ? "#16a34a" : score >= 50 ? "#f59e0b" : "#ef4444";
+  }
+  pIn.addEventListener("input", updStrength);
+  genBtn.addEventListener("click", () => { pIn.value = genStrongPass(); updStrength(); });
+  pRow.append(pIn, genBtn);
+  passWrap.append(pRow, sBar);
+
+  const emailF = field("contact_email", "Contact Email", "email", (whmSettings && whmSettings.contact_email) || "admin@madar.local");
+  domGrid.append(domF, nameF, passWrap, emailF);
+
+  // 2. Package & Owner
+  const pkgGrid = el("div", undefined, "vhm-form-grid");
+  const pkgOpts = [["", "— Default Server Quotas —"], ...pkgs.map((p) => [p.id, p.name + " (" + p.disk_mb + " MB Disk / " + p.max_databases + " DBs)"])];
+  const pkgF = field("package_id", "Choose a Package", "select", pkgs[0] ? pkgs[0].id : "", pkgOpts);
+  const ownerOpts = (model.users || []).map((u) => [u.id, u.email + " (" + u.role + ")"]);
+  const ownerF = field("owner_id", "Account Owner / Reseller", "select", model.user.id, ownerOpts.length ? ownerOpts : [[model.user.id, model.user.email]]);
+  pkgGrid.append(pkgF, ownerF);
+
+  // 3. DNS & Mail Settings
+  const dnsChk1 = el("label", undefined, "vhm-check-row");
+  const c1 = el("input"); c1.type = "checkbox"; c1.name = "enable_mail_dns"; c1.checked = true;
+  dnsChk1.append(c1, el("span", "Enable DKIM, SPF, and DMARC mail DNS records on this account"));
+  const dnsChk2 = el("label", undefined, "vhm-check-row");
+  const c2 = el("input"); c2.type = "checkbox"; c2.name = "enable_ssl"; c2.checked = true;
+  dnsChk2.append(c2, el("span", "Auto-issue initial X.509 SSL certificate for the primary domain"));
+
+  const createBtn = el("button", "Create", "vhm-btn-primary");
+  createBtn.type = "submit";
+  form.append(
+    vhmSecBox("1. Domain Information", [domGrid]),
+    vhmSecBox("2. Package & Reseller Ownership", [pkgGrid]),
+    vhmSecBox("3. DNS & SSL Provisioning Settings", [dnsChk1, dnsChk2]),
+    createBtn
+  );
+
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    action(async () => {
+      const raw = Object.fromEntries(new FormData(form));
+      const acctPassword = (raw.password || "").trim();
+      const created = await api("/api/accounts", {
+        domain: raw.domain.trim(),
+        name: raw.name.trim(),
+        owner: raw.owner_id,
+        password: acctPassword,
+      });
+      const domainLabel = created.domain || raw.domain.trim();
+      const usernameLabel = created.username || raw.name.trim();
+      const steps = [
+        "Account created: " + domainLabel,
+        "Vpanel Username: " + usernameLabel + (acctPassword ? "  |  Password: " + acctPassword : ""),
+      ];
+      if (raw.package_id) {
+        try {
+          await api("/api/accounts/" + created.id + "/package", { package_id: raw.package_id }, "PUT");
+          steps.push("Hosting package assigned.");
+        } catch {}
+      }
+      if (c1.checked) {
+        try {
+          await api("/api/accounts/" + created.id + "/dns/mail-preset", {});
+          steps.push("MX, SPF, and DMARC DNS records configured.");
+        } catch {}
+      }
+      if (c2.checked) {
+        try {
+          await api("/api/accounts/" + created.id + "/ssl", { domain: domainLabel, mode: "self-signed" });
+          steps.push("Initial SSL certificate issued.");
+        } catch {}
+      }
+      model = await api("/api/overview");
+      const okBox = el("div", undefined, "vhm-summary-ok");
+      okBox.append(el("h3", "Account Creation Complete!"));
+      const ul = el("ul");
+      steps.forEach((st) => ul.append(el("li", st)));
+      const bar = el("div", undefined, "vhm-toolbar");
+      const openVp = el("button", "Open Vpanel for " + domainLabel + " ↗", "vhm-btn-primary");
+      openVp.type = "button";
+      openVp.addEventListener("click", () => launchAccountSso(created.id, "/?account=" + encodeURIComponent(created.id) + "#tools"));
+      const goList = el("button", "Go to List Accounts", "vhm-btn-secondary");
+      goList.type = "button";
+      goList.addEventListener("click", () => openView("list_accounts"));
+      bar.append(openVp, goList);
+      okBox.append(ul, bar);
+      resultHost.replaceChildren(okBox);
+      form.reset();
+      notify("Account " + domainLabel + " provisioned successfully.");
+    });
+  });
+
+  host.append(resultHost, form);
+}
+
+async function renderPackages(host) {
+  host.append(pageHeader("Packages & Feature Manager", "Create hosting packages, manage resource quotas, and assign packages to accounts."));
+  const data = await api("/api/packages");
+  const pkgs = data.items || [];
+  let pTab = "list";
+  const tabHost = el("div");
+  const bodyHost = el("div");
+
+  function draw() {
+    tabHost.replaceChildren(vhmSubtabs(
+      [["list", "Existing Packages (" + pkgs.length + ")"], ["add", "Add a Package"], ["assign", "Assign Package to Account"]],
+      pTab,
+      (t) => { pTab = t; draw(); }
+    ));
+    if (pTab === "list") {
+      bodyHost.replaceChildren(el("div", undefined, "vhm-panel"));
+      bodyHost.firstChild.append(vhmTable(
+        ["Package Name", "Slug", "Disk (MB)", "Bandwidth (MB)", "Domains", "Databases", "Emails", "Backups"],
+        pkgs.map((p) => [el("strong", p.name), p.slug, String(p.disk_mb), String(p.bandwidth_mb), String(p.max_domains), String(p.max_databases), String(p.max_emails), String(p.max_backups)])
+      ));
+    } else if (pTab === "add") {
+      const form = el("form");
+      const g = el("div", undefined, "vhm-form-grid");
+      const nameF = field("name", "Package Name (e.g. Business Pro)", "text", "");
+      nameF.querySelector("input").required = true;
+      const slugF = field("slug", "Package Slug (e.g. business-pro)", "text", "");
+      slugF.querySelector("input").required = true;
+      nameF.querySelector("input").addEventListener("input", () => {
+        slugF.querySelector("input").value = nameF.querySelector("input").value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      });
+      g.append(
+        nameF, slugF,
+        field("disk_mb", "Disk Quota (MB)", "number", "5120"),
+        field("bandwidth_mb", "Monthly Bandwidth (MB)", "number", "51200"),
+        field("max_domains", "Max Domains", "number", "5"),
+        field("max_databases", "Max SQL Databases", "number", "10"),
+        field("max_emails", "Max Email Accounts", "number", "25"),
+        field("max_backups", "Max Backup Archives", "number", "10")
+      );
+      const sub = el("button", "Add Package", "vhm-btn-primary"); sub.type = "submit";
+      form.append(vhmSecBox("Package Resources", [g, sub]));
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        action(async () => {
+          const raw = Object.fromEntries(new FormData(form));
+          await api("/api/packages", {
+            name: raw.name.trim(), slug: raw.slug.trim(),
+            disk_mb: Number(raw.disk_mb), bandwidth_mb: Number(raw.bandwidth_mb),
+            max_domains: Number(raw.max_domains), max_databases: Number(raw.max_databases),
+            max_emails: Number(raw.max_emails), max_backups: Number(raw.max_backups),
+          });
+          notify("Package '" + raw.name + "' created.");
+          await renderMain();
+        });
+      });
+      bodyHost.replaceChildren(form);
+    } else {
+      const form = el("form");
+      if (!model.accounts.length || !pkgs.length) {
+        bodyHost.replaceChildren(vhmSecBox("Assign Package", [el("p", "Create at least one package and one account first.", "vhm-muted")]));
+        return;
+      }
+      const g = el("div", undefined, "vhm-form-grid");
+      g.append(
+        field("account_id", "Hosting Account", "select", model.accounts[0].id, model.accounts.map((a) => [a.id, a.domain + " (" + a.name + ")"])),
+        field("package_id", "Package", "select", pkgs[0].id, pkgs.map((p) => [p.id, p.name + " (" + p.disk_mb + " MiB)"])),
+        field("reseller_id", "Reseller pool (blank preserves existing allocation)", "select", "", [
+          ["", "Keep current pool / none for an unassigned account"],
+          ...(model.users || []).filter(u => u.role === "reseller").map(u => [u.id, u.email]),
+        ])
+      );
+      const sub = el("button", "Upgrade / Downgrade Account", "vhm-btn-primary"); sub.type = "submit";
+      form.append(vhmSecBox("Assign Package to Hosting Account", [g, sub]));
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        action(async () => {
+          const raw = Object.fromEntries(new FormData(form));
+          const assignment = { package_id: raw.package_id };
+          if (raw.reseller_id) assignment.reseller_id = raw.reseller_id;
+          await api("/api/accounts/" + raw.account_id + "/package", assignment, "PUT");
+          notify("Package successfully assigned to account.");
+        });
+      });
+      bodyHost.replaceChildren(form);
+    }
+  }
+  draw();
+  host.append(tabHost, bodyHost);
+}
+
+async function renderWhmSetup(host) {
+  host.append(pageHeader("Basic WebHost Manager Setup & Tweak Settings", "Configure server hostname, contact email, nameservers, default PHP version, and retention."));
+  const srv = await api("/api/whm/server");
+  const s = srv.settings || {};
+  whmSettings = s;
+  whmServices = srv;
+  const form = el("form");
+  const g1 = el("div", undefined, "vhm-form-grid");
+  g1.append(
+    field("hostname", "Server Hostname (FQDN)", "text", s.hostname || "server1.madar.local"),
+    field("contact_email", "Server Contact Email", "email", s.contact_email || "noc@madar.local")
+  );
+  const g2 = el("div", undefined, "vhm-form-grid");
+  g2.append(
+    field("ns1", "Primary Nameserver (NS1)", "text", s.ns1 || "ns1.madar.local"),
+    field("ns2", "Secondary Nameserver (NS2)", "text", s.ns2 || "ns2.madar.local")
+  );
+  const g3 = el("div", undefined, "vhm-form-grid");
+  g3.append(
+    field("default_php", "Default PHP Version", "select", s.default_php || "8.2", [["8.1", "PHP 8.1"], ["8.2", "PHP 8.2"], ["8.3", "PHP 8.3"], ["8.4", "PHP 8.4"]]),
+    field("max_upload_mb", "Max Upload Size (MB)", "number", String(s.max_upload_mb || 64)),
+    field("session_ttl_hours", "Session TTL (Hours)", "number", String(s.session_ttl_hours || 8)),
+    field("backup_retention_days", "Backup Retention (Days)", "number", String(s.backup_retention_days || 7))
+  );
+  const sub = el("button", "Save Changes", "vhm-btn-primary"); sub.type = "submit";
+  form.append(
+    vhmSecBox("Contact Information & Hostname", [g1]),
+    vhmSecBox("Nameservers", [g2]),
+    vhmSecBox("Tweak Settings (PHP, Upload, Session & Backups)", [g3]),
+    sub
+  );
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    action(async () => {
+      const raw = Object.fromEntries(new FormData(form));
+      await api("/api/whm/settings", {
+        ...raw,
+        max_upload_mb: Number(raw.max_upload_mb),
+        session_ttl_hours: Number(raw.session_ttl_hours),
+        backup_retention_days: Number(raw.backup_retention_days),
+      }, "PUT");
+      notify("VHM server settings saved.");
+      await refreshAll();
+    });
+  });
+  host.append(form);
+}
+
+async function renderIpFunctions(host) {
+  host.append(pageHeader("IP Functions", "Manage shared and dedicated IPv4/IPv6 addresses assigned to this server."));
+  const srv = await api("/api/whm/server");
+  const panel = el("div", undefined, "vhm-panel");
+  const bar = el("div", undefined, "vhm-toolbar");
+  const addBtn = el("button", "+ Add a New IP Address", "vhm-btn-primary");
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => {
+    openModal("Add a New IP Address", [
+      field("ip_address", "IP Address", "text", ""),
+      field("netmask", "Subnet Mask", "text", "255.255.255.0"),
+      field("interface_name", "Interface", "text", "eth0"),
+      field("kind", "Type", "select", "shared", [["shared", "Shared"], ["dedicated", "Dedicated"]]),
+      field("notes", "Notes", "text", ""),
+    ], async (raw) => {
+      await api("/api/whm/ips", raw);
+      notify("IP address added.");
+      await renderMain();
+    }, "Add IP");
+  });
+  bar.append(addBtn);
+  panel.append(bar, vhmTable(
+    ["IP Address", "Netmask", "Interface", "Type", "Notes", "Actions"],
+    (srv.ips || []).map((ip) => {
+      const del = el("button", "Delete", "vhm-btn-danger");
+      del.type = "button";
+      del.addEventListener("click", () => action(async () => {
+        await api("/api/whm/ips/" + ip.id, undefined, "DELETE");
+        notify("IP address removed.");
+        await renderMain();
+      }));
+      return [el("strong", ip.ip_address), ip.netmask, ip.interface_name, el("span", ip.kind, "vhm-pill"), ip.notes || "—", del];
+    })
+  ));
+  host.append(panel);
+}
+
+async function renderDnsCluster(host) {
+  host.append(pageHeader("DNS Cluster", "Synchronize DNS zone files across redundant nameserver nodes."));
+  const srv = await api("/api/whm/server");
+  const panel = el("div", undefined, "vhm-panel");
+  const bar = el("div", undefined, "vhm-toolbar");
+  const addBtn = el("button", "+ Add Cluster Node", "vhm-btn-primary");
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => {
+    openModal("Add DNS Cluster Node", [
+      field("hostname", "Node Hostname", "text", "ns2.example.com"),
+      field("ip_address", "Node IP Address", "text", ""),
+      field("role", "DNS Role", "select", "synchronize", [["synchronize", "Synchronize Changes"], ["write-only", "Write-only"], ["standalone", "Standalone"]]),
+    ], async (raw) => {
+      await api("/api/whm/dns-cluster", raw);
+      notify("DNS cluster node added.");
+      await renderMain();
+    }, "Add Node");
+  });
+  bar.append(addBtn);
+  panel.append(bar, vhmTable(
+    ["Hostname", "IP Address", "Role", "Status", "Actions"],
+    (srv.cluster || []).map((n) => {
+      const del = el("button", "Remove", "vhm-btn-danger");
+      del.type = "button";
+      del.addEventListener("click", () => action(async () => {
+        await api("/api/whm/dns-cluster/" + n.id, undefined, "DELETE");
+        notify("Cluster node removed.");
+        await renderMain();
+      }));
+      return [el("strong", n.hostname), n.ip_address, n.role, el("span", n.status || "online", "vhm-pill"), del];
+    })
+  ));
+  host.append(panel);
+}
+
+async function renderDnsZones(host) {
+  host.append(pageHeader("DNS Zone Manager", "Inspect, add, filter, and delete DNS zone records (A, AAAA, CNAME, MX, TXT, NS) across all hosted accounts."));
+  const panel = el("div", undefined, "vhm-panel");
+  if (!model.accounts.length) {
+    panel.append(el("p", "No hosting accounts available."));
+    host.append(panel);
+    return;
+  }
+  let acctId = model.accounts[0].id;
+  let typeFilter = "ALL";
+  const bar = el("div", undefined, "vhm-toolbar");
+  const sel = el("select");
+  sel.style.padding = "7px 10px";
+  sel.style.border = "1px solid #cbd5e1";
+  sel.style.borderRadius = "4px";
+  model.accounts.forEach((a) => {
+    const o = el("option", a.domain); o.value = a.id; sel.append(o);
+  });
+  const listHost = el("div");
+
+  async function loadZone() {
+    const data = await api("/api/accounts/" + acctId + "/domains");
+    const recs = (data.dns_records || []).filter((r) => typeFilter === "ALL" || r.record_type === typeFilter);
+    const fBar = el("div", undefined, "vhm-toolbar");
+    ["ALL", "A", "AAAA", "CNAME", "MX", "TXT", "NS"].forEach((tp) => {
+      const fb = el("button", tp, typeFilter === tp ? "vhm-btn-primary" : "vhm-btn-secondary");
+      fb.type = "button";
+      fb.addEventListener("click", () => { typeFilter = tp; action(loadZone); });
+      fBar.append(fb);
+    });
+    const addRecBtn = el("button", "+ Add DNS Record", "vhm-btn-primary");
+    addRecBtn.type = "button";
+    addRecBtn.addEventListener("click", () => {
+      openModal("Add DNS Record — " + data.primary_domain, [
+        field("record_type", "Record Type", "select", "A", [["A", "A"], ["AAAA", "AAAA"], ["CNAME", "CNAME"], ["MX", "MX"], ["TXT", "TXT"], ["NS", "NS"]]),
+        field("name", "Name (@ or subdomain)", "text", "@"),
+        field("value", "Record Value", "text", ""),
+        field("ttl", "TTL (Seconds)", "number", "3600"),
+      ], async (raw) => {
+        await api("/api/accounts/" + acctId + "/dns", {
+          domain: data.primary_domain, record_type: raw.record_type,
+          name: raw.name.trim(), value: raw.value.trim(), ttl: Number(raw.ttl || 3600), priority: 10,
+        });
+        notify("DNS record added.");
+        await loadZone();
+      }, "Save Record");
+    });
+    const mailBtn = el("button", "Auto-Add Mail DNS (MX+SPF+DMARC)", "vhm-btn-secondary");
+    mailBtn.type = "button";
+    mailBtn.addEventListener("click", () => action(async () => {
+      const res = await api("/api/accounts/" + acctId + "/dns/mail-preset", {});
+      notify("Added " + res.added + " mail DNS record(s).");
+      await loadZone();
+    }));
+    fBar.append(addRecBtn, mailBtn);
+
+    listHost.replaceChildren(
+      fBar,
+      vhmTable(
+        ["Domain", "Name", "Type", "Value", "TTL", "Actions"],
+        recs.map((r) => {
+          const del = el("button", "Delete", "vhm-btn-danger");
+          del.type = "button";
+          del.addEventListener("click", () => action(async () => {
+            await api("/api/accounts/" + acctId + "/dns/" + r.id, undefined, "DELETE");
+            notify("DNS record deleted.");
+            await loadZone();
+          }));
+          return [r.domain, r.name, el("span", r.record_type, "vhm-pill"), r.value, String(r.ttl), del];
+        })
+      )
+    );
+  }
+  sel.addEventListener("change", () => { acctId = sel.value; action(loadZone); });
+  bar.append(el("strong", "Zone / Account:"), sel);
+  panel.append(bar, listHost);
+  host.append(panel);
+  await loadZone();
+}
+
+async function renderServiceStatus(host) {
+  host.append(pageHeader("Service Status & Background Queue", "Live platform services, server health, and queued background jobs."));
+  const [svcData, jobsData] = await Promise.all([api("/api/whm/server"), api("/api/jobs")]);
+  whmServices = svcData;
+  whmSettings = svcData.settings || whmSettings;
+
+  const p1 = el("div", undefined, "vhm-panel");
+  const bar = el("div", undefined, "vhm-toolbar");
+  const tickBtn = el("button", "↻ Run Scheduler & Queue Tick", "vhm-btn-primary");
+  tickBtn.type = "button";
+  tickBtn.addEventListener("click", () => action(async () => {
+    const res = await api("/api/whm/run-worker", {});
+    notify("Worker cycle complete: " + (res.jobs_processed || []).length + " job(s); " + (res.schedules.queued || []).length + " scheduled queue entries; " + (res.schedules.blocked || []).length + " schedule(s) require review. Automatic archive deletion is disabled.");
+    await renderMain();
+  }));
+  bar.append(tickBtn);
+  p1.append(el("h3", "Server Services"), bar, vhmTable(
+    ["Service", "Status", "Details"],
+    (svcData.services || []).map((sv) => [
+      el("strong", sv.name || sv.service),
+      el("span", sv.status || "running", "vhm-pill" + (sv.status === "stopped" ? " err" : sv.status === "planned" ? " warn" : "")),
+      sv.detail || sv.description || "Operational",
+    ])
+  ));
+
+  const jobsList = jobsData.items || jobsData.jobs || [];
+  const p2 = el("div", undefined, "vhm-panel");
+  p2.append(el("h3", "Recent Queue Jobs (" + jobsList.length + ")"), vhmTable(
+    ["Job Type", "Status", "Attempts", "Created"],
+    jobsList.slice(0, 20).map((j) => [
+      j.job_type || j.kind || "job",
+      el("span", j.state || j.status || "queued", "vhm-pill" + ((j.state || j.status) === "failed" ? " err" : (j.state || j.status) === "queued" ? " warn" : "")),
+      String(j.attempts || 0),
+      fmtDate(j.created),
+    ])
+  ));
+  host.append(p1, p2);
+}
+
+async function renderTerminal(host) {
+  host.append(pageHeader("VHM Server Diagnostics Terminal", "Read-only live server diagnostics summary for VHM (:8767) and Vpanel (:8766)."));
+  const s = whmSettings || {};
+  const panel = el("div", undefined, "vhm-panel");
+  const lines = [
+    "root@" + (s.hostname || "server1.madar.local") + ":~# vhm-status --summary",
+    "------------------------------------------------------------",
+    "Product         : VHM · Madar Core " + (model.version || "0.5.0"),
+    "VHM Port        : " + (location.port || "8767") + " (Standalone Server Management)",
+    "Vpanel Port     : 8766 (Hosting Account Workspace)",
+    "Hostname        : " + (s.hostname || "server1.madar.local"),
+    "Nameservers     : " + (s.ns1 || "ns1.madar.local") + " / " + (s.ns2 || "ns2.madar.local"),
+    "Default PHP     : PHP " + (s.default_php || "8.2"),
+    "Accounts        : " + model.accounts.length + " provisioned",
+    "Users           : " + (model.users || []).length + " registered",
+    "Audit Events    : " + (model.audit || []).length + " logged",
+    "------------------------------------------------------------",
+    "All core services operational.",
+  ];
+  panel.append(el("pre", lines.join("\n"), "vhm-terminal"));
+  host.append(panel);
+}
+
+async function renderResellers(host) {
+  host.append(pageHeader("Resellers & Users Manager", "Manage Admin, Reseller, and Customer accounts and role-based access."));
+  const panel = el("div", undefined, "vhm-panel");
+  const bar = el("div", undefined, "vhm-toolbar");
+  const addBtn = el("button", "+ Create User / Reseller", "vhm-btn-primary");
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => {
+    openModal("Create User / Reseller", [
+      field("email", "Email", "email", ""),
+      field("password", "Password (min 12 chars)", "password", ""),
+      field("role", "Role", "select", "reseller", [["admin", "Admin (VHM Root)"], ["reseller", "Reseller"], ["customer", "Customer"]]),
+    ], async (raw) => {
+      await api("/api/users", raw);
+      notify("User created.");
+      await refreshAll();
+    }, "Create User");
+  });
+  bar.append(addBtn);
+  panel.append(bar, vhmTable(
+    ["Email", "Role", "Created"],
+    (model.users || []).map((u) => [el("strong", u.email), el("span", u.role, "vhm-pill"), fmtDate(u.created)])
+  ));
+  host.append(panel);
+  HostingOperations.mountAllocations(host, {
+    request: api, users: model.users || [], version: model.version,
+  });
+}
+
+async function renderSecurityCenter(host) {
+  host.append(pageHeader("Security Center", "Manage Two-Factor Authentication (TOTP) and active login sessions."));
+  const sec = await api("/api/security");
+  const sessions = sec.sessions || [];
+  const p1 = el("div", undefined, "vhm-panel");
+  const mfaEnabled = Boolean(sec.mfa_enabled);
+  const openSecBtn = el("button", "Manage Full 2FA Setup in Vpanel ↗", "vhm-btn-secondary");
+  openSecBtn.type = "button";
+  openSecBtn.addEventListener("click", () => window.open(VPANEL_ORIGIN + "/#security", "_blank", "noopener"));
+  p1.append(
+    el("h3", "Two-Factor Authentication"),
+    el("p", "MFA Status: " + (mfaEnabled ? "Enabled (TOTP Active)" : "Not Enabled"), "vhm-muted"),
+    el("div", undefined, "vhm-toolbar")
+  );
+  p1.lastChild.append(openSecBtn);
+
+  const p2 = el("div", undefined, "vhm-panel");
+  p2.append(el("h3", "Active Sessions (" + sessions.length + ")"), vhmTable(
+    ["Device / Agent", "Current", "Created", "Expires"],
+    sessions.map((s) => [s.device || s.public_id || "Session", s.current ? el("span", "Current", "vhm-pill") : "Active", fmtDate(s.created), fmtDate(s.expires)])
+  ));
+  host.append(p1, p2);
+}
+
+async function renderLicenses(host) {
+  host.append(pageHeader("Licensing & ResellerCenter", "Manage product licenses and integration keys."));
+  const panel = el("div", undefined, "vhm-panel");
+  panel.append(vhmTable(
+    ["Product", "Target / IP", "Status", "Created"],
+    (model.licenses || []).map((l) => [el("strong", l.product), l.target || l.ip || "—", el("span", l.status || "active", "vhm-pill"), fmtDate(l.created)])
+  ));
+  host.append(panel);
+}
+
+async function renderAuditLog(host) {
+  host.append(pageHeader("Audit & Activity Log", "Complete log of administrative and hosting operations."));
+  const panel = el("div", undefined, "vhm-panel");
+  panel.append(vhmTable(
+    ["Action", "Target", "Actor", "Timestamp"],
+    (model.audit || []).map((e) => [el("strong", e.action), e.target, e.actor, fmtDate(e.created)])
+  ));
+  host.append(panel);
+}
+
+async function renderBackups(host) {
+  host.append(pageHeader("Server Backups & Transfers", "Inspect and create SHA-256 verified backup archives across all hosted accounts."));
+  const panel = el("div", undefined, "vhm-panel");
+  if (!model.accounts.length) {
+    panel.append(el("p", "No hosting accounts available.", "vhm-muted"));
+    host.append(panel);
+    return;
+  }
+  let acctId = model.accounts[0].id;
+  const bar = el("div", undefined, "vhm-toolbar");
+  const sel = el("select");
+  sel.style.padding = "7px 10px";
+  sel.style.border = "1px solid #cbd5e1";
+  sel.style.borderRadius = "4px";
+  model.accounts.forEach((a) => { const o = el("option", a.domain); o.value = a.id; sel.append(o); });
+  const runBtn = el("button", "+ Run Instant Verified Backup", "vhm-btn-primary");
+  runBtn.type = "button";
+  const openBtn = el("button", "Open Backup Wizard in Vpanel ↗", "vhm-btn-secondary");
+  openBtn.type = "button";
+  openBtn.addEventListener("click", () => window.open(VPANEL_ORIGIN + "/?account=" + encodeURIComponent(acctId) + "#backups", "_blank", "noopener"));
+  bar.append(el("strong", "Account:"), sel, runBtn, openBtn);
+
+  const listHost = el("div");
+  async function loadAcctBackups() {
+    const res = await api("/api/accounts/" + acctId + "/backup-archives");
+    listHost.replaceChildren(vhmTable(
+      ["Archive ID", "Files", "Size", "Status", "Created", "Download"],
+      (res.items || []).map((b) => {
+        const dl = el("a", "Download ZIP", "vhm-foot-link");
+        dl.href = "/api/accounts/" + acctId + "/backup-archives/" + b.id + "/download";
+        return [b.id.slice(0, 12), String(b.file_count), (b.archive_bytes / 1024).toFixed(1) + " KB", el("span", b.status, "vhm-pill"), fmtDate(b.created), dl];
+      })
+    ));
+  }
+  sel.addEventListener("change", () => { acctId = sel.value; action(loadAcctBackups); });
+  runBtn.addEventListener("click", () => action(async () => {
+    await api("/api/accounts/" + acctId + "/backup-archives", { note: "VHM server backup", scope: "files" });
+    notify("SHA-256 verified backup created.");
+    await loadAcctBackups();
+  }));
+  panel.append(bar, listHost);
+  host.append(panel);
+  await loadAcctBackups();
+}
+
+async function renderMultiPhp(host) {
+  host.append(pageHeader("MultiPHP Manager", "View and update PHP versions and memory/upload limits for every hosted account on this server."));
+  const panel = el("div", undefined, "vhm-panel");
+  if (!model.accounts.length) {
+    panel.append(el("p", "No hosting accounts provisioned.", "vhm-muted"));
+    host.append(panel);
+    return;
+  }
+  const rows = [];
+  for (const a of model.accounts) {
+    let sw = null;
+    try { sw = await api("/api/accounts/" + a.id + "/software"); } catch { sw = null; }
+    const p = (sw && sw.php) || { php_version: "8.2", memory_limit: "256M", upload_max_filesize: "64M", compression_gzip: true };
+    const verSel = el("select");
+    verSel.style.padding = "5px 8px";
+    verSel.style.border = "1px solid #cbd5e1";
+    verSel.style.borderRadius = "4px";
+    ["8.0", "8.1", "8.2", "8.3", "8.4"].forEach((v) => {
+      const o = el("option", "PHP " + v + " (ea-php" + v.replace(".", "") + ")");
+      o.value = v;
+      if (v === p.php_version) o.selected = true;
+      verSel.append(o);
+    });
+    const applyBtn = el("button", "Apply", "vhm-btn-primary");
+    applyBtn.type = "button";
+    applyBtn.addEventListener("click", () => action(async () => {
+      await api("/api/accounts/" + a.id + "/php", {
+        php_version: verSel.value, memory_limit: p.memory_limit || "256M",
+        upload_max_filesize: p.upload_max_filesize || "64M", max_execution_time: 60,
+        display_errors: false, compression_gzip: Boolean(p.compression_gzip),
+      }, "PUT");
+      notify("PHP version updated to PHP " + verSel.value + " for " + a.domain + ".");
+    }));
+    rows.push([el("strong", a.domain), a.name, verSel, p.memory_limit || "256M", p.upload_max_filesize || "64M", applyBtn]);
+  }
+  panel.append(vhmTable(["Domain", "Account", "PHP Version", "Memory Limit", "Max Upload", "Action"], rows));
+  host.append(panel);
+}
+
+async function renderSslHosts(host) {
+  host.append(pageHeader("Manage SSL Hosts", "Inspect installed SSL/TLS certificates across all hosted accounts and issue new X.509 certificates."));
+  const panel = el("div", undefined, "vhm-panel");
+  if (!model.accounts.length) {
+    panel.append(el("p", "No hosting accounts provisioned.", "vhm-muted"));
+    host.append(panel);
+    return;
+  }
+  const bar = el("div", undefined, "vhm-toolbar");
+  const issueBtn = el("button", "+ Issue SSL Certificate", "vhm-btn-primary");
+  issueBtn.type = "button";
+  issueBtn.addEventListener("click", () => {
+    openModal("Issue X.509 SSL Certificate", [
+      field("account_id", "Hosting Account", "select", model.accounts[0].id, model.accounts.map((a) => [a.id, a.domain])),
+      field("domain", "Domain", "text", model.accounts[0].domain),
+      field("mode", "Mode", "select", "self-signed", [["self-signed", "Generate Local X.509 Certificate"], ["custom", "Custom PEM"]]),
+    ], async (raw) => {
+      await api("/api/accounts/" + raw.account_id + "/ssl", { domain: raw.domain.trim(), mode: raw.mode, cert_pem: null });
+      notify("SSL certificate installed for " + raw.domain.trim() + ".");
+      await renderMain();
+    }, "Install Certificate");
+  });
+  bar.append(issueBtn);
+
+  const rows = [];
+  for (const a of model.accounts) {
+    let sec = null;
+    try { sec = await api("/api/accounts/" + a.id + "/security-controls"); } catch { sec = null; }
+    ((sec && sec.ssl) || []).forEach((c) => {
+      rows.push([el("strong", c.domain), a.name, c.issuer, fmtDate(c.not_after), el("span", c.status || "active", "vhm-pill")]);
+    });
+  }
+  panel.append(bar, vhmTable(["Domain", "Account", "Issuer", "Expires", "Status"], rows));
+  host.append(panel);
+}
+
+async function renderMain() {
+  const host = $("#vhm-content");
+  host.replaceChildren();
+  if (currentView === "home") renderHome(host);
+  else if (currentView === "list_accounts") await renderListAccounts(host);
+  else if (currentView === "create_account") await renderCreateAccount(host);
+  else if (currentView === "packages") await renderPackages(host);
+  else if (currentView === "whm_setup") await renderWhmSetup(host);
+  else if (currentView === "ip_functions") await renderIpFunctions(host);
+  else if (currentView === "dns_cluster") await renderDnsCluster(host);
+  else if (currentView === "dns_zones") await renderDnsZones(host);
+  else if (currentView === "service_status") await renderServiceStatus(host);
+  else if (currentView === "terminal") await renderTerminal(host);
+  else if (currentView === "resellers") await renderResellers(host);
+  else if (currentView === "security_center") await renderSecurityCenter(host);
+  else if (currentView === "licenses") await renderLicenses(host);
+  else if (currentView === "audit_log") await renderAuditLog(host);
+  else if (currentView === "backups") await renderBackups(host);
+  else if (currentView === "multiphp") await renderMultiPhp(host);
+  else if (currentView === "ssl_hosts") await renderSslHosts(host);
+  else if (currentView === "backup_recovery") HostingOperations.mountRecoveryReview(host, {
+    request: api, accounts: model.accounts, version: model.version,
+  });
+  else if (currentView === "jobs") HostingOperations.mountJobs(host, {
+    request: api, accounts: model.accounts, version: model.version, allowAll: true,
+  });
+  else if (currentView === "resources") HostingOperations.mountResources(host, {
+    request: api, accounts: model.accounts, version: model.version,
+  });
+  else renderHome(host);
+}
+
+async function refreshAll() {
+  model = await api("/api/overview");
+  if (model.user.role !== "admin") {
+    notify("VHM requires an Administrator account. Opening Vpanel (:8766) instead.", true);
+  }
+  try {
+    const srv = await api("/api/whm/server");
+    whmSettings = srv.settings || {};
+    whmServices = srv;
+  } catch {
+    whmSettings = whmSettings || {};
+    whmServices = whmServices || { services: [] };
+  }
+  const tel = (whmServices && whmServices.telemetry) || {};
+  $("#vhm-meta-user").textContent = model.user.role === "admin" ? "root (" + model.user.email + ")" : model.user.email;
+  $("#vhm-meta-host").textContent = whmSettings.hostname || "server1.madar.local";
+  if (tel.os_name) $("#vhm-meta-os").textContent = tel.os_name + " (" + (tel.execution_mode || "local") + ")";
+  if (tel.load_avg) $("#vhm-meta-load").textContent = tel.load_avg;
+  $("#vhm-footer-ver").textContent = model.version || "0.5.0";
+  $("#vhm-login-screen").hidden = true;
+  $("#vhm-app").hidden = false;
+  renderSidebar();
+  await renderMain();
+}
+
+function bindGlobalEvents() {
+  $("#vhm-home-brand").addEventListener("click", () => openView("home"));
+  $("#vhm-bell-btn").addEventListener("click", () => openView("audit_log"));
+  $("#vhm-logout-btn").addEventListener("click", () => action(async () => {
+    await api("/api/logout", {});
+    model = null;
+    showLogin();
+  }));
+  $("#vhm-expand-all").addEventListener("click", () => {
+    VHM_CATEGORIES.forEach((c) => expandedCats.add(c.name));
+    renderSidebar();
+  });
+  $("#vhm-collapse-all").addEventListener("click", () => {
+    expandedCats.clear();
+    renderSidebar();
+  });
+  $("#vhm-side-search").addEventListener("input", (e) => {
+    sideSearch = e.target.value;
+    renderSidebar();
+  });
+  $("#vhm-top-search").addEventListener("input", (e) => {
+    topSearch = e.target.value;
+    renderSidebar();
+    if (currentView === "home") renderMain();
+  });
+  document.querySelectorAll(".vhm-foot-link[data-view]").forEach((btn) => {
+    btn.addEventListener("click", () => openView(btn.dataset.view));
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && !e.ctrlKey && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
+      e.preventDefault();
+      $("#vhm-top-search").focus();
+    } else if (e.key === "/" && e.ctrlKey) {
+      e.preventDefault();
+      $("#vhm-side-search").focus();
+    }
+  });
+
+  // Modal events
+  $("#vhm-modal-close").addEventListener("click", () => $("#vhm-modal").close());
+  $("#vhm-modal-cancel").addEventListener("click", () => $("#vhm-modal").close());
+  $("#vhm-modal-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!modalHandler) return;
+    const raw = Object.fromEntries(new FormData($("#vhm-modal-form")));
+    action(async () => {
+      await modalHandler(raw);
+      $("#vhm-modal").close();
+    });
+  });
+
+  // Login & MFA forms
+  document.querySelectorAll(".vhm-vpanel-url").forEach((link) => {
+    link.href = VPANEL_ORIGIN;
+  });
+  $("#vhm-login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#vhm-login-error").textContent = "";
+    const raw = Object.fromEntries(new FormData(e.target));
+    const ident = (raw.username || raw.email || "").trim();
+    try {
+      const res = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: ident, password: raw.password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        $("#vhm-login-error").textContent = data.detail || "Invalid credentials";
+        return;
+      }
+      if (data.mfa_required) {
+        mfaToken = data.mfa_token;
+        $("#vhm-login-form").hidden = true;
+        $("#vhm-mfa-form").hidden = false;
+        return;
+      }
+      await refreshAll();
+    } catch (err) {
+      $("#vhm-login-error").textContent = err.message || "Login failed";
+    }
+  });
+  $("#vhm-mfa-back").addEventListener("click", () => {
+    mfaToken = null;
+    $("#vhm-mfa-form").hidden = true;
+    $("#vhm-login-form").hidden = false;
+  });
+  $("#vhm-mfa-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#vhm-mfa-error").textContent = "";
+    const raw = Object.fromEntries(new FormData(e.target));
+    try {
+      const res = await fetch("/api/login/mfa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mfa_token: mfaToken, code: raw.code }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        $("#vhm-mfa-error").textContent = data.detail || "Invalid code";
+        return;
+      }
+      await refreshAll();
+    } catch (err) {
+      $("#vhm-mfa-error").textContent = err.message || "Verification failed";
+    }
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  bindGlobalEvents();
+  window.addEventListener("hashchange", () => {
+    if (!model) return;
+    const next = readHashView();
+    if (next !== currentView) openView(next, true);
+  });
+  currentView = readHashView();
+  refreshAll().catch(() => showLogin());
+});

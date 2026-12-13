@@ -1,0 +1,122 @@
+/* Shared VHM / Vpanel workspace layout. Branding and data belong to this app. */
+:root {
+  --nav: #232950;
+  --green: #315ba5;
+  --bg: #fafafa;
+  --ink: #24324a;
+}
+.sidebar {
+  left: 0;
+  right: auto;
+  width: 280px;
+  background: #232950;
+  padding: 28px 15px;
+}
+.shell { margin-left: 280px; margin-right: 0; }
+.brand { justify-content: flex-end; padding: 0 12px; }
+.brand b { font-size: 38px; font-style: italic; letter-spacing: -1.5px; }
+.brand-symbol { background: #fff; color: #232950; border-radius: 6px; }
+.brand small { font-size: 11px; color: #c5c9e1; }
+.workspace { border-color: #525876; padding: 12px; }
+.console-switch { background: #1a2045; }
+.console-switch .chosen,
+body[data-console=vpanel] .console-switch .chosen { background: #fff; color: #232950; }
+.nav-search-label { font-size: 12px; color: #d8daeb; }
+.nav-search-label input { background: #f4f5f8; color: #232950; font-size: 13px; border-color: #c3c7d7; }
+.nav-search-label input::placeholder { color: #676c84; }
+.sidebar nav .nav-entry { color: #e0e2ef; font-size: 15px; padding: 14px 12px; border-radius: 3px; }
+.sidebar nav .nav-entry span { font-size: 14px; }
+.sidebar nav .nav-entry.selected { color: #fff; background: #3b426e; border-right-color: #ff844d; }
+.sidebar nav .nav-entry:hover { background: #373e69; }
+.menu-symbol { color: #cfd4ec; }
+.nav-label { color: #a8afcf; font-size: 11px; }
+.sidebar-footer { border-color: #505777; }
+header { height: 76px; padding: 0 30px; box-shadow: 0 2px 5px #0000000a; }
+.header-actions { font-size: 12px; }
+.console-badge { font-size: 11px; border-color: #c9cddd; color: #3e4d74; background: #fff; }
+main { max-width: none; padding: 32px 28px 24px; }
+.page-heading { margin-bottom: 30px; }
+.page-heading h1 { font-size: 34px; font-weight: normal; color: #343434; }
+.page-heading p { font-size: 14px; }
+.page-heading .eyebrow { color: #6b7183; font-size: 10px; }
+.console-banner, .hosting-welcome { background: #fff; border-color: #e9e9ec; border-radius: 5px; box-shadow: 0 3px 13px #00000005; }
+.console-banner h2, .hosting-welcome h2 { font-size: 26px; font-weight: normal; }
+.console-banner p, .hosting-welcome p { font-size: 14px; }
+.console-banner .primary { background: #0846ac; border-color: #0846ac; }
+.banner-product { color: #232950; font-size: 13px; }
+.console-stats { gap: 16px; }
+.server-setup { margin-bottom: 28px; }
+.server-setup > h2 { color: #343434; font-size: 26px; font-weight: normal; margin: 30px 0 18px; }
+.setup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.setup-item { display: flex; align-items: flex-start; gap: 20px; text-align: right; background: #fff; border: 1px solid #ededf0; border-radius: 5px; padding: 24px; box-shadow: 0 3px 12px #00000004; }
+.setup-item:hover { border-color: #b3bed2; }
+.setup-icon { color: #ff6c2d; font-size: 34px; }
+.setup-item b { display: block; font-weight: normal; font-size: 18px; color: #263a56; margin-bottom: 12px; }
+.setup-item small { display: block; color: #68758d; font-size: 14px; line-height: 1.8; }
+.setup-item em { display: block; font-style: normal; color: #947349; font-size: 11px; margin-top: 10px; }
+.console-stat { border-radius: 5px; border-color: #e9e9ec; }
+.console-stat > span { font-size: 13px; }
+.console-stat small { font-size: 11px; }
+.console-columns { grid-template-columns: minmax(0, 1fr) 300px; direction: ltr; gap: 18px; }
+.console-columns > * { direction: rtl; }
+.card { border-radius: 5px; border-color: #e6e6e9; box-shadow: 0 3px 12px #00000004; }
+.card-header { padding: 23px 20px; }
+.card-header h2 { font-size: 17px; font-weight: normal; }
+.card-header p { font-size: 12px; }
+.console-action { min-height: 132px; padding: 27px 24px; }
+.console-action b { font-size: 17px; font-weight: normal; }
+.console-action small { font-size: 13px; line-height: 1.8; }
+.console-action > span { color: #ff6c2d; font-size: 24px; }
+.context-column .card-body { padding: 18px 22px; }
+.context-column label, .context-column select { font-size: 13px; }
+.info-row { font-size: 13px; gap: 12px; padding: 17px 0; }
+.info-row span { color: #626f86; }
+.info-row b { color: #263a56; line-height: 1.6; }
+.event-item b { font-size: 12px; }
+.event-item small { font-size: 11px; }
+.link-button { font-size: 13px; }
+table { font-size: 13px; }
+.tool-section { border-radius: 5px; border-color: #e6e6e9; box-shadow: 0 3px 12px #00000004; margin-bottom: 19px; }
+.tool-section > summary { padding: 22px; }
+.tool-section h2 { font-size: 16px; font-weight: normal; }
+.tool-section > summary small { font-size: 11px; }
+.group-icon { color: #ff6c2d; font-size: 25px; }
+.tool-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 6px 18px; }
+.tool-item { min-height: 100px; padding: 19px 8px; gap: 14px; }
+.tool-mark { background: transparent; color: #232950; font-size: 30px; border: 1px solid #d7dbe3; border-bottom: 2px solid #ff7842; border-radius: 8px; width: 44px; height: 44px; }
+.tool-description b { font-size: 15px; color: #315ba5; line-height: 1.5; margin-bottom: 5px; }
+.tool-description small { font-size: 11px; color: #788297; }
+.tool-state { font-size: 9px; padding: 4px 5px; }
+.login-intro { background: #232950; }
+.versioned-editor { min-height: 280px; resize: vertical; font: 14px/1.7 Consolas, monospace; tab-size: 2; }
+.file-revision-status { overflow-wrap: anywhere; unicode-bidi: plaintext; font-size: 12px; line-height: 1.9; color: #536078; margin: 18px 0; }
+.pill.partial { color: #72551f; background: #faf1d9; }
+@media (min-width: 1650px) {
+  .tool-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .console-columns { grid-template-columns: minmax(0, 1fr) 350px; }
+}
+@media (max-width: 1250px) {
+  .sidebar { width: 240px; }
+  .shell { margin-left: 240px; }
+  .console-columns { grid-template-columns: 1fr; }
+  .context-column { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+}
+@media (max-width: 760px) {
+  .sidebar { width: auto; position: relative; padding: 20px; }
+  .shell { margin: 0; }
+  .brand { justify-content: flex-start; }
+  .sidebar nav .nav-entry { font-size: 13px; padding: 10px; }
+  .sidebar nav .nav-entry span { font-size: 12px; }
+  header { padding: 0 18px; }
+  main { padding: 24px 18px; }
+  .page-heading h1 { font-size: 28px; }
+  .page-heading p { font-size: 12px; }
+  .console-banner h2, .hosting-welcome h2 { font-size: 22px; overflow-wrap: anywhere; }
+  .console-columns { display: block; }
+  .context-column { display: block; }
+  .tool-grid { grid-template-columns: 1fr; padding: 4px 12px; }
+  .tool-description b { font-size: 14px; }
+  .console-actions { grid-template-columns: 1fr; }
+  .setup-grid { grid-template-columns: 1fr; }
+  .server-setup > h2 { font-size: 22px; }
+}
