@@ -3045,8 +3045,7 @@ async function renderTweakSettings(host) {
   cfgCrumb.type = "button";
   cfgCrumb.addEventListener("click", () => openView("whm_setup"));
   crumb.append(homeCrumb, document.createTextNode(" / "), cfgCrumb, document.createTextNode(" / Tweak Settings"));
-  const sub = el("p", "Configure global server behavior across Compression, Domains, Mail, Notifications, PHP, Security, SQL, and System.", "vhm-term-sub");
-  head.append(titleRow, crumb, sub);
+  head.append(titleRow, crumb);
   host.append(head);
 
   const data = await api("/api/whm/tweak-settings");
@@ -3057,75 +3056,175 @@ async function renderTweakSettings(host) {
     {
       key: "compression", label: "Compression",
       items: [
-        { k: "gzip_level", type: "number", min: 1, max: 9, title: "Gzip compression level (1–9)", desc: "Controls Nginx gzip compression level for text, CSS, JS, and JSON responses.", def: "6" },
-        { k: "enable_http2", type: "bool", title: "Enable HTTP/2 on SSL virtual hosts", desc: "Serve HTTPS websites using HTTP/2 multiplexing for faster page loads.", def: "On" },
-        { k: "compress_static_assets", type: "bool", title: "Compress static web assets", desc: "Automatically compress HTML, CSS, JavaScript, and SVG responses.", def: "On" },
+        { k: "gzip_level", type: "number", min: 1, max: 9, title: "Gzip compression level", desc: "Nginx gzip compression level (1 = fastest, 9 = smallest).", def: 6 },
+        { k: "enable_http2", type: "bool", title: "Enable HTTP/2 on SSL virtual hosts", desc: "Serve HTTPS websites using HTTP/2 multiplexing.", def: true },
+        { k: "compress_static_assets", type: "bool", title: "Compress static web assets", desc: "Automatically compress HTML, CSS, JS, and SVG files.", def: true },
+        { k: "gzip_panel_output", type: "bool", title: "Use INFORMATION_SCHEMA / gzip compression for Vpanel responses", desc: "Enable HTTP compression for VHM and Vpanel web interfaces.", def: true },
+      ],
+    },
+    {
+      key: "vpanel", label: "Vpanel",
+      items: [
+        { k: "vpanel_display_quotas", type: "bool", title: "Display disk usage & quota bars in Vpanel", desc: "Show real-time disk and resource bars in the Jupiter sidebar.", def: true },
+        { k: "vpanel_trash_auto_purge_days", type: "number", min: 0, max: 365, title: "File Manager Trash auto-purge age (days)", desc: "Automatically purge files older than this many days from .trash (0 = never).", def: 30 },
+        { k: "vpanel_allow_lang_change", type: "bool", title: "Allow Vpanel users to change interface language", desc: "Permit hosting account users to switch between Arabic and English.", def: true },
+        { k: "vpanel_show_disk_warnings", type: "bool", title: "Show disk quota warnings in Vpanel", desc: "Display a warning banner when an account nears its disk quota.", def: true },
+        { k: "vpanel_enable_softaculous", type: "bool", title: "Enable Softaculous / App Installer strip in Vpanel", desc: "Show quick application installer cards on the Vpanel Tools home page.", def: true },
+      ],
+    },
+    {
+      key: "development", label: "Development",
+      items: [
+        { k: "dev_api_debug_log", type: "bool", title: "Enable verbose API debug logging", desc: "Log extended request diagnostics for troubleshooting integrations.", def: false },
+        { k: "dev_verbose_errors", type: "bool", title: "Display detailed developer error traces", desc: "Include extended technical details in error responses (keep Off in production).", def: false },
+        { k: "dev_allow_custom_hooks", type: "bool", title: "Allow custom provisioning hooks", desc: "Permit post-account-creation and post-backup automation hooks.", def: true },
+      ],
+    },
+    {
+      key: "display", label: "Display",
+      items: [
+        { k: "display_default_theme", type: "select", opts: [["jupiter", "jupiter"], ["jupiter-compact", "jupiter-compact"]], title: "Default Vpanel theme", desc: "Theme applied to newly created Vpanel accounts.", def: "jupiter" },
+        { k: "display_default_locale", type: "select", opts: [["en", "English (en)"], ["ar", "Arabic (ar)"]], title: "Default panel locale", desc: "Default language for new user sessions.", def: "en" },
+        { k: "display_accounts_per_page", type: "number", min: 10, max: 500, title: "Default accounts per page in List Accounts", desc: "Maximum number of account rows shown per page.", def: 30 },
+        { k: "display_topbar_load", type: "bool", title: "Display server load averages in VHM top bar", desc: "Show live 1m / 5m / 15m load averages in the header.", def: true },
       ],
     },
     {
       key: "domains", label: "Domains",
       items: [
-        { k: "allow_unregistered_domains", type: "bool", title: "Allow unregistered domains", desc: "Allow creation of addon/parked domains that are not yet registered in public DNS.", def: "Off" },
-        { k: "allow_remote_domains", type: "bool", title: "Allow Remote Domains", desc: "Allow creation of domains pointing to external nameservers not hosted on this server.", def: "Off" },
-        { k: "allow_reseller_subdomains", type: "bool", title: "Allow Resellers to create subdomains of server hostname", desc: "Permit reseller accounts to provision subdomains under shared domains.", def: "On" },
-        { k: "default_dns_ttl", type: "number", min: 60, max: 86400, title: "Default DNS zone TTL (seconds)", desc: "Time-to-live assigned to newly created DNS zone records.", def: "14400" },
+        { k: "allow_unregistered_domains", type: "bool", title: "Allow unregistered domains", desc: "Allow creation of domains that are not yet registered with a public registrar.", def: false },
+        { k: "allow_remote_domains", type: "bool", title: "Allow Remote Domains", desc: "Allow creation of domains pointing to external nameservers.", def: false },
+        { k: "allow_reseller_subdomains", type: "bool", title: "Allow Resellers to create subdomains of shared domains", desc: "Permit reseller accounts to provision subdomains under shared domains.", def: true },
+        { k: "allow_cross_account_parking", type: "bool", title: "Allow users to park subdomains of the server's hostname", desc: "Permit parking subdomains that match the server hostname.", def: false },
+        { k: "prevent_hostname_subdomains", type: "bool", title: "Prevent users from creating subdomains outside their public domain", desc: "Restrict subdomain creation to domains owned by the account.", def: true },
+        { k: "enable_proxy_subdomains", type: "bool", title: "Proxy subdomains (vpanel., vhm., webmail.)", desc: "Automatically add proxy subdomain DNS records for new accounts.", def: true },
+        { k: "default_dns_ttl", type: "number", min: 60, max: 86400, title: "Default DNS zone TTL (seconds)", desc: "Default TTL for newly created DNS zone records.", def: 14400 },
+      ],
+    },
+    {
+      key: "logging", label: "Logging",
+      items: [
+        { k: "log_style", type: "select", opts: [["combined", "combined"], ["common", "common"]], title: "Web server access log format", desc: "Combined includes referrers and user agents; common logs basic requests.", def: "combined" },
+        { k: "log_rotate_mb", type: "number", min: 10, max: 4096, title: "Log rotation size threshold (MB)", desc: "Rotate Nginx and panel logs once they exceed this threshold.", def: 300 },
+        { k: "archive_logs_monthly", type: "bool", title: "Archive logs in user home directory at end of each month", desc: "Compress and archive monthly access logs per hosting account.", def: true },
+        { k: "audit_retention_days", type: "number", min: 7, max: 730, title: "VHM Audit Log retention (days)", desc: "Number of days to retain administrative audit events.", def: 90 },
       ],
     },
     {
       key: "mail", label: "Mail",
       items: [
-        { k: "max_hourly_emails", type: "number", min: 10, max: 50000, title: "Max hourly emails per domain", desc: "Maximum number of outbound emails each domain can send per hour to prevent spam abuse.", def: "200" },
-        { k: "default_catchall_action", type: "select", opts: [["fail", "Fail (reject unrouted mail)"], ["blackhole", "Discard (:blackhole:)"], ["system", "Forward to account owner"]], title: "Initial default/catch-all forwarder destination", desc: "Default behavior for unrouted email addresses on newly created accounts.", def: "fail" },
-        { k: "enable_boxtrapper", type: "bool", title: "Enable BoxTrapper spam trap", desc: "Allow Vpanel users to enable challenge-response verification for incoming mail.", def: "On" },
-        { k: "prevent_nobody_mail", type: "bool", title: 'Prevent "nobody" from sending mail', desc: "Block unauthenticated PHP scripts running as the web user from sending outbound email.", def: "On" },
-        { k: "track_email_origin", type: "bool", title: "Track email origin via X-Source headers", desc: "Insert X-Source / X-PHP-Script headers to identify which account or script sent an email.", def: "On" },
+        { k: "max_hourly_emails", type: "number", min: 10, max: 50000, title: "Max hourly emails per domain", desc: "Maximum outbound emails any single domain may send per hour.", def: 200 },
+        { k: "max_defer_fail_pct", type: "number", min: 0, max: 100, title: "Maximum percentage of failed or deferred messages a domain may send per hour", desc: "Set 0 for Unlimited. Blocks compromised accounts from spamming.", def: 0 },
+        { k: "default_catchall_action", type: "select", opts: [["fail", "fail (default)"], ["blackhole", "blackhole"], ["system", "system account"]], title: "Initial default/catch-all forwarder destination", desc: "Default handling for unrouted email addresses on new accounts.", def: "fail" },
+        { k: "enable_boxtrapper", type: "bool", title: "Enable BoxTrapper spam trap", desc: "Allow Vpanel users to enable challenge-response spam filtering.", def: true },
+        { k: "enable_spamassassin", type: "bool", title: "Enable Apache SpamAssassin™ spam filter", desc: "Enable incoming spam scoring and filtering rules.", def: true },
+        { k: "prevent_nobody_mail", type: "bool", title: 'Prevent "nobody" from sending mail', desc: "Block unauthenticated PHP scripts from sending mail as the web user.", def: true },
+        { k: "track_email_origin", type: "bool", title: "Track email origin via X-Source email headers", desc: "Insert origin headers to identify scripts sending outbound mail.", def: true },
+        { k: "enable_mailing_lists", type: "bool", title: "Enable mailing lists", desc: "Allow hosting accounts to create and manage group mailing lists.", def: true },
+        { k: "auto_dkim_spf_new_accounts", type: "bool", title: "Enable DKIM and SPF on newly created accounts", desc: "Automatically configure DKIM & SPF DNS records during account creation.", def: true },
       ],
     },
     {
       key: "notifications", label: "Notifications",
       items: [
-        { k: "disk_warn_percent", type: "number", min: 50, max: 99, title: "Account disk usage warning threshold (%)", desc: "Send a warning notification when an account exceeds this percentage of its disk quota.", def: "80%" },
-        { k: "disk_critical_percent", type: "number", min: 60, max: 100, title: "Account disk usage critical threshold (%)", desc: "Send a critical alert when an account reaches this percentage of its disk quota.", def: "95%" },
-        { k: "notify_on_suspend", type: "bool", title: "Notify administrator when an account is suspended", desc: "Log and alert the server contact email whenever an account is suspended or unsuspended.", def: "On" },
-        { k: "notify_on_failed_login", type: "bool", title: "Notify administrator on repeated failed logins", desc: "Trigger security alert when brute-force login lockouts occur on VHM or Vpanel.", def: "On" },
+        { k: "disk_warn_percent", type: "number", min: 50, max: 99, title: "Account disk usage warning threshold (%)", desc: "Warn account owner when disk usage exceeds this percentage.", def: 80 },
+        { k: "disk_critical_percent", type: "number", min: 60, max: 100, title: "Account disk usage critical threshold (%)", desc: "Send critical alert when disk usage reaches this percentage.", def: 95 },
+        { k: "bandwidth_warn_percent", type: "number", min: 50, max: 100, title: "Account bandwidth warning threshold (%)", desc: "Alert owner when monthly bandwidth usage exceeds this percentage.", def: 80 },
+        { k: "notify_on_create", type: "bool", title: "Send notification when a new account is created", desc: "Email the server contact address upon new account provisioning.", def: true },
+        { k: "notify_on_suspend", type: "bool", title: "Send notification when an account is suspended", desc: "Log and alert when an account is suspended or unsuspended.", def: true },
+        { k: "notify_on_failed_login", type: "bool", title: "Send notification on brute-force login lockouts", desc: "Alert admin when repeated failed login attempts trigger a lockout.", def: true },
+        { k: "cpu_load_alert_threshold", type: "number", min: 1, max: 128, title: "CPU load average alert threshold", desc: "Flag high server load in VHM monitoring when 5-min load exceeds this value.", def: 8 },
       ],
     },
     {
       key: "php", label: "PHP",
       items: [
-        { k: "default_php", type: "select", opts: [["8.1", "PHP 8.1"], ["8.2", "PHP 8.2"], ["8.3", "PHP 8.3"], ["8.4", "PHP 8.4"]], title: "Default PHP version for new accounts", desc: "Default PHP-FPM runtime assigned to newly provisioned hosting accounts.", def: "8.3" },
-        { k: "php_max_upload_mb", type: "number", min: 2, max: 2048, title: "PHP max upload size (MB)", desc: "Sets upload_max_filesize in PHP-FPM live on Linux servers.", def: "100 MB" },
-        { k: "php_max_post_mb", type: "number", min: 2, max: 2048, title: "PHP max POST size (MB)", desc: "Sets post_max_size in PHP-FPM (should be >= max upload size).", def: "105 MB" },
-        { k: "php_max_execution_time", type: "number", min: 15, max: 3600, title: "PHP max execution time (seconds)", desc: "Maximum script execution duration before PHP-FPM terminates the request.", def: "120s" },
-        { k: "php_memory_limit_mb", type: "number", min: 64, max: 8192, title: "PHP memory limit (MB)", desc: "Default memory_limit allocated to PHP-FPM worker processes.", def: "256 MB" },
+        { k: "default_php", type: "select", opts: [["8.1", "PHP 8.1"], ["8.2", "PHP 8.2"], ["8.3", "PHP 8.3"], ["8.4", "PHP 8.4"]], title: "Default PHP version for new accounts", desc: "Default PHP-FPM runtime for newly provisioned accounts.", def: "8.3" },
+        { k: "php_max_upload_mb", type: "number", min: 2, max: 2048, title: "Vpanel PHP max upload size (MB)", desc: "Applies live to upload_max_filesize in PHP-FPM on Linux.", def: 100 },
+        { k: "php_max_post_mb", type: "number", min: 2, max: 2048, title: "Vpanel PHP max POST size (MB)", desc: "Applies live to post_max_size in PHP-FPM on Linux.", def: 105 },
+        { k: "php_max_execution_time", type: "number", min: 15, max: 3600, title: "Vpanel PHP max execution time (seconds)", desc: "Applies live to max_execution_time in PHP-FPM.", def: 120 },
+        { k: "php_memory_limit_mb", type: "number", min: 64, max: 8192, title: "Vpanel PHP memory limit (MB)", desc: "Applies live to memory_limit in PHP-FPM.", def: 256 },
+        { k: "php_display_errors", type: "bool", title: "Display PHP errors globally", desc: "Keep Off in production to prevent leaking file paths.", def: false },
+        { k: "php_allow_url_fopen", type: "bool", title: "Enable PHP allow_url_fopen", desc: "Allow PHP scripts to open remote URLs via file functions.", def: true },
+      ],
+    },
+    {
+      key: "redirection", label: "Redirection",
+      items: [
+        { k: "require_ssl", type: "bool", title: "Always redirect to SSL/TLS", desc: "Redirect HTTP panel requests to HTTPS automatically.", def: false },
+        { k: "non_ssl_redirect_dest", type: "select", opts: [["origin", "Origin Domain Name"], ["hostname", "Hostname"]], title: "Non-SSL redirect destination", desc: "Destination used when redirecting non-SSL panel requests.", def: "origin" },
+        { k: "ssl_redirect_dest", type: "select", opts: [["hostname", "SSL Certificate Name / Hostname"], ["origin", "Origin Domain Name"]], title: "SSL redirect destination", desc: "Destination used when redirecting SSL panel requests.", def: "hostname" },
+        { k: "logout_redirect_url", type: "text", title: "Logout redirection URL", desc: "Optional URL to redirect users to after logging out of Vpanel.", def: "" },
       ],
     },
     {
       key: "security", label: "Security",
       items: [
-        { k: "cookie_ip_validation", type: "select", opts: [["strict", "strict (exact IP match)"], ["loose", "loose (same /24 subnet)"], ["disabled", "disabled"]], title: "Cookie IP validation", desc: "Validates that session cookies originate from the same IP range as the login request.", def: "loose" },
-        { k: "require_ssl", type: "bool", title: "Always redirect VHM/Vpanel to HTTPS", desc: "Require TLS encryption for all administrative and hosting panel connections.", def: "Off" },
-        { k: "session_ttl_hours", type: "number", min: 1, max: 168, title: "Session lifetime TTL (hours)", desc: "Number of hours an idle VHM/Vpanel session remains valid before requiring re-login.", def: "8 hours" },
-        { k: "max_login_attempts", type: "number", min: 3, max: 50, title: "Brute-force lockout threshold (attempts)", desc: "Failed login attempts before temporarily locking the client IP address.", def: "8" },
-        { k: "enforce_admin_2fa", type: "bool", title: "Require Two-Factor Authentication (2FA) for VHM admins", desc: "Mandate TOTP authenticator verification for all administrator logins.", def: "Off" },
-        { k: "hide_php_header", type: "bool", title: "Hide PHP X-Powered-By response header", desc: "Sets expose_php = Off in PHP-FPM to prevent version fingerprinting.", def: "On" },
+        { k: "cookie_ip_validation", type: "select", opts: [["strict", "strict"], ["loose", "loose (default)"], ["disabled", "disabled"]], title: "Cookie IP validation", desc: "Validate that session cookies come from the same IP range as login.", def: "loose" },
+        { k: "blank_referrer_check", type: "bool", title: "Blank referrer safety check", desc: "Block requests with missing HTTP Referer header on sensitive actions.", def: false },
+        { k: "referrer_safety_check", type: "bool", title: "Referrer safety check", desc: "Only allow requests whose Referer matches the panel host.", def: true },
+        { k: "session_ttl_hours", type: "number", min: 1, max: 168, title: "Session lifetime TTL (hours)", desc: "Hours before an inactive VHM/Vpanel session expires.", def: 8 },
+        { k: "max_login_attempts", type: "number", min: 3, max: 50, title: "Brute-force lockout threshold (attempts)", desc: "Failed logins before locking out the client IP.", def: 8 },
+        { k: "lockout_minutes", type: "number", min: 1, max: 1440, title: "Brute-force lockout duration (minutes)", desc: "Duration of IP lockout after exceeding failed login attempts.", def: 10 },
+        { k: "enforce_admin_2fa", type: "bool", title: "Require Two-Factor Authentication (2FA) for VHM root/admins", desc: "Mandate TOTP authenticator code on VHM logins.", def: false },
+        { k: "hide_php_header", type: "bool", title: "Hide PHP X-Powered-By header (expose_php = Off)", desc: "Applies live to PHP-FPM to hide PHP version headers.", def: true },
+        { k: "min_password_strength", type: "number", min: 0, max: 100, title: "Minimum required password strength (0–100)", desc: "Minimum password complexity score enforced on account creation.", def: 65 },
+        { k: "allow_password_reset", type: "bool", title: "Allow Vpanel users to reset passwords", desc: "Enable self-service password changes inside Vpanel.", def: true },
+      ],
+    },
+    {
+      key: "server", label: "Server",
+      items: [
+        { k: "max_http_body_mb", type: "number", min: 10, max: 2048, title: "Maximum HTTP request body size (MB)", desc: "Maximum upload body size permitted by Nginx virtual hosts.", def: 100 },
+        { k: "max_concurrent_jobs", type: "number", min: 1, max: 32, title: "Max concurrent background queue workers", desc: "Maximum asynchronous jobs executed simultaneously.", def: 4 },
+        { k: "worker_tick_seconds", type: "number", min: 10, max: 3600, title: "Background scheduler interval (seconds)", desc: "Polling interval for scheduled backups and provisioning jobs.", def: 60 },
+        { k: "live_telemetry_enabled", type: "bool", title: "Enable live Linux telemetry polling", desc: "Collect real-time CPU, load, RAM, and disk metrics.", def: true },
+        { k: "server_disk_alert_pct", type: "number", min: 50, max: 99, title: "System partition disk alert threshold (%)", desc: "Warn administrator when root filesystem exceeds this usage.", def: 90 },
+      ],
+    },
+    {
+      key: "software", label: "Software",
+      items: [
+        { k: "allow_app_toolkit", type: "bool", title: "Enable WordPress & Laravel App Toolkit", desc: "Allow Vpanel accounts to manage CMS and Laravel deployments.", def: true },
+        { k: "auto_update_composer", type: "bool", title: "Keep Composer & CLI tools available globally", desc: "Expose Composer and PHP-CLI for customer web applications.", def: true },
+        { k: "allow_app_manager", type: "bool", title: "Enable Node.js / Python / Ruby Application Manager", desc: "Allow accounts to register non-PHP web applications.", def: true },
       ],
     },
     {
       key: "sql", label: "SQL",
       items: [
-        { k: "allow_remote_sql", type: "bool", title: "Allow remote MariaDB/MySQL connections", desc: "Permit authorized customer database users to connect remotely on port 3306.", def: "Off" },
-        { k: "sql_slow_query_sec", type: "number", min: 1, max: 120, title: "MariaDB slow query log threshold (seconds)", desc: "Log SQL queries that take longer than this duration for performance tuning.", def: "5s" },
-        { k: "sql_innodb_file_per_table", type: "bool", title: "Enable InnoDB file-per-table storage", desc: "Store each InnoDB table in its own .ibd tablespace file for easier disk reclamation.", def: "On" },
+        { k: "allow_remote_sql", type: "bool", title: "Allow remote MariaDB/MySQL connections", desc: "Permit authorized database users to connect remotely on port 3306.", def: false },
+        { k: "sql_slow_query_sec", type: "number", min: 1, max: 120, title: "MariaDB slow query log threshold (seconds)", desc: "Log SQL statements exceeding this execution time.", def: 5 },
+        { k: "sql_innodb_file_per_table", type: "bool", title: "Enable InnoDB file-per-table storage", desc: "Store each InnoDB table in its own .ibd file.", def: true },
+        { k: "sql_max_user_connections", type: "number", min: 0, max: 500, title: "Max concurrent connections per DB user (0 = Unlimited)", desc: "Limit simultaneous MariaDB connections per tenant user.", def: 0 },
+        { k: "sql_prefix_db_names", type: "bool", title: "Require database prefixing", desc: "Prefix newly created database names and users with the account username.", def: true },
+      ],
+    },
+    {
+      key: "stats_logs", label: "Stats and Logs",
+      items: [
+        { k: "stats_awstats", type: "bool", title: "Enable Awstats stats program", desc: "Allow accounts to view Awstats traffic reports.", def: true },
+        { k: "stats_webalizer", type: "bool", title: "Enable Webalizer stats program", desc: "Allow accounts to view Webalizer traffic reports.", def: true },
+        { k: "stats_analog", type: "bool", title: "Enable Analog Stats program", desc: "Allow accounts to view Analog Stats reports.", def: false },
+        { k: "stats_interval_hours", type: "number", min: 1, max: 168, title: "Log processing interval (hours)", desc: "Frequency for updating account traffic and bandwidth statistics.", def: 24 },
+        { k: "keep_raw_access_logs", type: "bool", title: "Retain raw access logs per domain", desc: "Allow Vpanel users to download raw Nginx access logs.", def: true },
+      ],
+    },
+    {
+      key: "stats_programs", label: "Stats Programs",
+      items: [
+        { k: "allow_user_stats_choice", type: "bool", title: "Allow users to choose their active stats programs", desc: "Enable Metrics Editor inside Vpanel.", def: true },
+        { k: "stats_retention_days", type: "number", min: 7, max: 365, title: "Statistics retention period (days)", desc: "Number of days to keep processed analytics records.", def: 30 },
       ],
     },
     {
       key: "system", label: "System",
       items: [
-        { k: "backup_retention_days", type: "number", min: 1, max: 365, title: "Backup archive retention (days)", desc: "Number of days to retain verified SHA-256 account backup archives.", def: "7 days" },
-        { k: "max_concurrent_jobs", type: "number", min: 1, max: 32, title: "Max concurrent background queue jobs", desc: "Maximum number of asynchronous provisioning and backup jobs processed simultaneously.", def: "4" },
-        { k: "live_telemetry_enabled", type: "bool", title: "Enable live Linux telemetry polling", desc: "Collect real-time CPU load, memory, disk, and service status metrics.", def: "On" },
-        { k: "log_rotate_mb", type: "number", min: 10, max: 4096, title: "Log rotation size threshold (MB)", desc: "Rotate Nginx and control-plane logs once they exceed this size.", def: "300 MB" },
+        { k: "backup_retention_days", type: "number", min: 1, max: 365, title: "Backup archive retention (days)", desc: "Days to keep verified SHA-256 backup archives.", def: 7 },
+        { k: "backup_staging_dir", type: "text", title: "Backup staging directory", desc: "Directory used to store temporary backup archives during generation.", def: "/opt/vpanel/state/backups" },
+        { k: "backup_compression_level", type: "number", min: 1, max: 9, title: "Backup ZIP compression level (1–9)", desc: "Higher levels save disk space at slightly higher CPU usage.", def: 6 },
+        { k: "allow_account_transfers", type: "bool", title: "Allow account backup/restore transfers", desc: "Permit exporting and restoring full account archives.", def: true },
+        { k: "backup_suspended_accounts", type: "bool", title: "Include suspended accounts in scheduled backups", desc: "Continue backing up accounts even while suspended.", def: true },
       ],
     },
   ];
@@ -3133,9 +3232,14 @@ async function renderTweakSettings(host) {
   let activeTab = "all";
   const form = el("form");
 
-  const tabBar = el("div", undefined, "vhm-bs-tabbar");
-  const tabsLeft = el("div", undefined, "vhm-bs-tabs");
-  tabsLeft.style.flexWrap = "wrap";
+  // Exact WHM Scrollable Tab Strip with < and > buttons + Find input
+  const tabBar = el("div", undefined, "vhm-bs-tabbar vhm-tw-tabbar");
+  const navLeft = el("button", "‹", "vhm-tw-scroll-btn"); navLeft.type = "button";
+  const tabsScroll = el("div", undefined, "vhm-tw-tabs-scroll");
+  const navRight = el("button", "›", "vhm-tw-scroll-btn"); navRight.type = "button";
+  navLeft.addEventListener("click", () => { tabsScroll.scrollBy({ left: -240, behavior: "smooth" }); });
+  navRight.addEventListener("click", () => { tabsScroll.scrollBy({ left: 240, behavior: "smooth" }); });
+
   const tabBtns = {};
   [["all", "All"], ...TWEAK_SCHEMA.map((s) => [s.key, s.label])].forEach(([key, lbl]) => {
     const b = el("button", lbl, "vhm-bs-tab" + (activeTab === key ? " active" : ""));
@@ -3146,16 +3250,16 @@ async function renderTweakSettings(host) {
       applyFilter();
     });
     tabBtns[key] = b;
-    tabsLeft.append(b);
+    tabsScroll.append(b);
   });
 
   const findWrap = el("div", undefined, "vhm-bs-find");
   findWrap.append(el("span", "Find", "vhm-muted"));
   const findIn = el("input");
   findIn.type = "search";
-  findIn.placeholder = "Search tweak settings...";
+  findIn.placeholder = "Filter settings...";
   findWrap.append(findIn);
-  tabBar.append(tabsLeft, findWrap);
+  tabBar.append(navLeft, tabsScroll, navRight, findWrap);
   form.append(tabBar);
 
   const box = el("div", undefined, "vhm-bs-box");
@@ -3167,20 +3271,27 @@ async function renderTweakSettings(host) {
     rowsMeta.push({ isHeader: true, sec: sec.key, el: hdr });
 
     sec.items.forEach((item) => {
-      const row = el("div", undefined, "vhm-bs-row");
+      const row = el("div", undefined, "vhm-bs-row vhm-tw-row");
       const left = el("div", undefined, "vhm-bs-desc");
-      left.append(el("strong", item.title), el("p", item.desc));
-      const right = el("div", undefined, "vhm-bs-ctrl");
+      const titleLine = el("div", undefined, "vhm-tw-titleline");
+      titleLine.append(el("span", item.title));
+      const helpQ = el("span", "?", "vhm-tw-q");
+      helpQ.title = item.desc;
+      titleLine.append(helpQ);
+      left.append(titleLine, el("p", item.desc, "vhm-tw-desc"));
 
+      const right = el("div", undefined, "vhm-bs-ctrl");
       if (item.type === "bool") {
-        const g = el("div", undefined, "vhm-inline-row");
+        const g = el("div", undefined, "vhm-bs-eth");
         [[true, "On"], [false, "Off"]].forEach(([val, lbl]) => {
           const lb = el("label", undefined, "vhm-bs-radio-row");
           const r = el("input");
           r.type = "radio"; r.name = item.k; r.value = val ? "1" : "0";
           r.checked = Boolean(cur[item.k]) === val;
           r.addEventListener("change", () => { cur[item.k] = val; });
+          const isDef = item.def === val;
           lb.append(r, document.createTextNode(" " + lbl));
+          if (isDef) lb.append(el("em", " default", "vhm-tw-def"));
           g.append(lb);
         });
         right.append(g);
@@ -3190,7 +3301,13 @@ async function renderTweakSettings(host) {
           const o = el("option", l); o.value = v; if (String(cur[item.k]) === String(v)) o.selected = true; sel.append(o);
         });
         sel.addEventListener("change", () => { cur[item.k] = sel.value; });
-        right.append(sel);
+        right.append(sel, el("div", "Default: " + item.def, "vhm-bs-req"));
+      } else if (item.type === "text") {
+        const inp = el("input");
+        inp.type = "text"; inp.name = item.k; inp.className = "vhm-bs-input";
+        inp.value = String(cur[item.k] ?? "");
+        inp.addEventListener("input", () => { cur[item.k] = inp.value; });
+        right.append(inp, el("div", "Default: " + (item.def || "blank"), "vhm-bs-req"));
       } else {
         const inp = el("input");
         inp.type = "number"; inp.name = item.k; inp.className = "vhm-bs-input";
@@ -3198,9 +3315,9 @@ async function renderTweakSettings(host) {
         if (item.max !== undefined) inp.max = String(item.max);
         inp.value = String(cur[item.k] ?? "");
         inp.addEventListener("input", () => { cur[item.k] = Number(inp.value); });
-        right.append(inp);
+        right.append(inp, el("div", "Default: " + item.def, "vhm-bs-req"));
       }
-      right.append(el("div", "Default: " + item.def, "vhm-bs-req"));
+
       row.append(left, right);
       box.append(row);
       rowsMeta.push({

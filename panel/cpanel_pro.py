@@ -2609,51 +2609,115 @@ def build_router(
         ]
         return {'email': addr, 'domain': dom, 'is_local': bool(acct), 'steps': steps}
 
-    # === WHM Tweak Settings (28 real server tuning controls across 8 categories) ===
+    # === WHM Tweak Settings (75+ real server tuning controls across all 17 WHM categories) ===
 
     TWEAK_DEFAULTS: dict[str, Any] = {
         # Compression
         'gzip_level': 6,
         'enable_http2': True,
         'compress_static_assets': True,
+        'gzip_panel_output': True,
+        # Vpanel
+        'vpanel_display_quotas': True,
+        'vpanel_trash_auto_purge_days': 30,
+        'vpanel_allow_lang_change': True,
+        'vpanel_show_disk_warnings': True,
+        'vpanel_enable_softaculous': True,
+        # Development
+        'dev_api_debug_log': False,
+        'dev_verbose_errors': False,
+        'dev_allow_custom_hooks': True,
+        # Display
+        'display_default_theme': 'jupiter',
+        'display_default_locale': 'en',
+        'display_accounts_per_page': 30,
+        'display_topbar_load': True,
         # Domains
         'allow_unregistered_domains': False,
         'allow_remote_domains': False,
         'allow_reseller_subdomains': True,
+        'allow_cross_account_parking': False,
+        'prevent_hostname_subdomains': True,
+        'enable_proxy_subdomains': True,
         'default_dns_ttl': 14400,
+        # Logging
+        'log_style': 'combined',
+        'log_rotate_mb': 300,
+        'archive_logs_monthly': True,
+        'audit_retention_days': 90,
         # Mail
         'max_hourly_emails': 200,
+        'max_defer_fail_pct': 0,
         'default_catchall_action': 'fail',
         'enable_boxtrapper': True,
+        'enable_spamassassin': True,
         'prevent_nobody_mail': True,
         'track_email_origin': True,
+        'enable_mailing_lists': True,
+        'auto_dkim_spf_new_accounts': True,
         # Notifications
         'disk_warn_percent': 80,
         'disk_critical_percent': 95,
+        'bandwidth_warn_percent': 80,
+        'notify_on_create': True,
         'notify_on_suspend': True,
         'notify_on_failed_login': True,
+        'cpu_load_alert_threshold': 8,
         # PHP
         'default_php': '8.3',
         'php_max_upload_mb': 100,
         'php_max_post_mb': 105,
         'php_max_execution_time': 120,
         'php_memory_limit_mb': 256,
+        'php_display_errors': False,
+        'php_allow_url_fopen': True,
+        # Redirection
+        'require_ssl': False,
+        'non_ssl_redirect_dest': 'origin',
+        'ssl_redirect_dest': 'hostname',
+        'logout_redirect_url': '',
         # Security
         'cookie_ip_validation': 'loose',
-        'require_ssl': False,
+        'blank_referrer_check': False,
+        'referrer_safety_check': True,
         'session_ttl_hours': 8,
         'max_login_attempts': 8,
+        'lockout_minutes': 10,
         'enforce_admin_2fa': False,
         'hide_php_header': True,
+        'min_password_strength': 65,
+        'allow_password_reset': True,
+        # Server
+        'max_http_body_mb': 100,
+        'max_concurrent_jobs': 4,
+        'worker_tick_seconds': 60,
+        'live_telemetry_enabled': True,
+        'server_disk_alert_pct': 90,
+        # Software
+        'allow_app_toolkit': True,
+        'auto_update_composer': True,
+        'allow_app_manager': True,
         # SQL
         'allow_remote_sql': False,
         'sql_slow_query_sec': 5,
         'sql_innodb_file_per_table': True,
+        'sql_max_user_connections': 0,
+        'sql_prefix_db_names': True,
+        # Stats and Logs
+        'stats_awstats': True,
+        'stats_webalizer': True,
+        'stats_analog': False,
+        'stats_interval_hours': 24,
+        'keep_raw_access_logs': True,
+        # Stats Programs
+        'allow_user_stats_choice': True,
+        'stats_retention_days': 30,
         # System
         'backup_retention_days': 7,
-        'max_concurrent_jobs': 4,
-        'live_telemetry_enabled': True,
-        'log_rotate_mb': 300,
+        'backup_staging_dir': '/opt/vpanel/state/backups',
+        'backup_compression_level': 6,
+        'allow_account_transfers': True,
+        'backup_suspended_accounts': True,
     }
 
     @router.get('/api/whm/tweak-settings')
