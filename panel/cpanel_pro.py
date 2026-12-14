@@ -2058,4 +2058,290 @@ def build_router(
             'short_cwd': _short_cwd(new_cwd, home),
         }
 
+    # === WHM Basic WebHost Manager Setup (Contact Info, Basic Config, Ethernet, Nameservers) ===
+
+    def _detect_interfaces() -> list[str]:
+        if os.name != 'nt':
+            net_dir = Path('/sys/class/net')
+            if net_dir.is_dir():
+                ifaces = sorted(p.name for p in net_dir.iterdir() if p.name != 'lo')
+                if ifaces:
+                    return ifaces
+        return ['eth0', 'ens3', 'enp0s31f6']
+
+    def _detect_ipv4() -> str:
+        try:
+            import socket
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(('8.8.8.8', 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except OSError:
+            return '127.0.0.1'
+
+    @router.get('/api/whm/basic-setup')
+    def get_whm_basic_setup(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            stored = {r['key']: json.loads(r['value_json']) for r in connection.execute('SELECT key, value_json FROM whm_settings').fetchall()}
+        ifaces = _detect_interfaces()
+        defaults = {
+            'hostname': stored.get('hostname', 'server1.madar.local'),
+            'contact_email': stored.get('contact_email', 'noc@madar.local'),
+            'from_name': stored.get('from_name', ''),
+            'reply_to_email': stored.get('reply_to_email', ''),
+            'sms_email': stored.get('sms_email', ''),
+            'webhook_url': stored.get('webhook_url', ''),
+            'slack_webhook': stored.get('slack_webhook', ''),
+            'shared_ipv4': stored.get('shared_ipv4') or _detect_ipv4(),
+            'shared_ipv6': stored.get('shared_ipv6', ''),
+            'ethernet_device': stored.get('ethernet_device') or ifaces[0],
+            'home_dir': stored.get('home_dir', '/home'),
+            'home_prefix': stored.get('home_prefix', 'home'),
+            'default_theme': stored.get('default_theme', 'jupiter'),
+            'cgi_alias': stored.get('cgi_alias', True),
+            'zone_ttl': int(stored.get('zone_ttl', 14400)),
+            'min_ttl': int(stored.get('min_ttl', 86400)),
+            'log_style': stored.get('log_style', 'combined'),
+            'default_php': stored.get('default_php', '8.2'),
+            'max_upload_mb': int(stored.get('max_upload_mb', 100)),
+            'ns1': stored.get('ns1', 'ns1.madar.local'),
+            'ns2': stored.get('ns2', 'ns2.madar.local'),
+            'ns3': stored.get('ns3', ''),
+            'ns4': stored.get('ns4', ''),
+            'ns_records': stored.get('ns_records', {}),
+            'dns_cluster_enabled': bool(stored.get('dns_cluster_enabled', False)),
+            'dns_cluster_local_role': stored.get('dns_cluster_local_role', 'synchronize'),
+        }
+        return {'config': defaults, 'interfaces': ifaces}
+
+    class BasicSetupInput(BaseModel):
+        contact_email: str = Field(default='', max_length=500)
+        from_name: str = Field(default='', max_length=160)
+        reply_to_email: str = Field(default='', max_length=254)
+        sms_email: str = Field(default='', max_length=500)
+        webhook_url: str = Field(default='', max_length=500)
+        slack_webhook: str = Field(default='', max_length=500)
+        shared_ipv4: str = Field(default='', max_length=64)
+        shared_ipv6: str = Field(default='', max_length=128)
+        ethernet_device: str = Field(default='eth0', max_length=64)
+        home_dir: str = Field(default='/home', max_length=128)
+        home_prefix: str = Field(default='home', max_length=64)
+        default_theme: str = Field(default='jupiter', max_length=32)
+        cgi_alias: bool = True
+        zone_ttl: int = Field(default=14400, ge=60, le=2147483647)
+        min_ttl: int = Field(default=86400, ge=60, le=2147483647)
+        log_style: str = Field(default='combined', max_length=32)
+        ns1: str = Field(default='', max_length=253)
+        ns2: str = Field(default='', max_length=253)
+        ns3: str = Field(default='', max_length=253)
+        ns4: str = Field(default='', max_length=253)
+
+    @router.put('/api/whm/basic-setup')
+    def put_whm_basic_setup(request: Request, body: BasicSetupInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            payload = body.model_dump()
+            for k, v in payload.items():
+                connection.execute('INSERT OR REPLACE INTO whm_settings VALUES(?,?,?)', (k, json.dumps(v), ts))
+            _audit(connection, user['id'], 'whm.basic_setup_updated', body.ethernet_device or 'config', ts)
+            return {'ok': True, 'config': payload}
+
+    class NsRecordInput(BaseModel):
+        nameserver: str = Field(min_length=3, max_length=253)
+        ipv4: str = Field(min_length=7, max_length=64)
+        ipv6: str = Field(default='', max_length=128)
+
+    @router.post('/api/whm/nameservers/record')
+    def save_nameserver_record(request: Request, body: NsRecordInput):
+        try:
+            clean_v4 = str(ipaddress.IPv4Address(body.ipv4.strip()))
+        except ValueError as exc:
+            raise HTTPException(422, 'عنوان IPv4 غير صالح') from exc
+        clean_v6 = ''
+        if body.ipv6.strip():
+            try:
+                clean_v6 = str(ipaddress.IPv6Address(body.ipv6.strip()))
+            except ValueError as exc:
+                raise HTTPException(422, 'عنوان IPv6 غير صالح') from exc
+        ns = body.nameserver.strip().lower().rstrip('.')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            row = connection.execute("SELECT value_json FROM whm_settings WHERE key='ns_records'").fetchone()
+            records = json.loads(row['value_json']) if row else {}
+            records[ns] = {'ipv4': clean_v4, 'ipv6': clean_v6, 'updated': ts}
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('ns_records',?,?)", (json.dumps(records), ts))
+            _audit(connection, user['id'], 'whm.nameserver_record', f'{ns}->{clean_v4}', ts)
+            return {'ok': True, 'nameserver': ns, 'ipv4': clean_v4, 'ipv6': clean_v6, 'ns_records': records}
+
+    # === WHM Mail Queue Manager ===
+
+    def _ensure_mail_queue_table(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS whm_mail_queue('
+            'id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipients TEXT NOT NULL, '
+            'subject TEXT NOT NULL, size_bytes INTEGER NOT NULL, status TEXT NOT NULL, '
+            'reason TEXT NOT NULL, body_preview TEXT NOT NULL, created INTEGER NOT NULL)'
+        )
+
+    @router.get('/api/whm/mail-queue')
+    def list_whm_mail_queue(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_mail_queue_table(connection)
+            rows = [dict(r) for r in connection.execute('SELECT * FROM whm_mail_queue ORDER BY created DESC').fetchall()]
+        # Also inspect live Postfix queue on Linux if postqueue is installed
+        live_items: list[dict[str, Any]] = []
+        if os.name != 'nt':
+            try:
+                res = subprocess.run(['postqueue', '-j'], capture_output=True, text=True, timeout=4)
+                if res.returncode == 0 and res.stdout.strip():
+                    for line in res.stdout.splitlines():
+                        try:
+                            item = json.loads(line)
+                            recips = ', '.join(r.get('address', '') for r in item.get('recipients', []))
+                            reasons = '; '.join(r.get('delay_reason', '') for r in item.get('recipients', []) if r.get('delay_reason'))
+                            live_items.append({
+                                'id': item.get('queue_id', secrets.token_hex(6)),
+                                'sender': item.get('sender') or '[System]',
+                                'recipients': recips or '—',
+                                'subject': '(Live Postfix Queue)',
+                                'size_bytes': int(item.get('message_size', 0)),
+                                'status': 'Frozen' if item.get('queue_name') == 'hold' else 'Queued',
+                                'reason': reasons or 'Pending delivery',
+                                'body_preview': f"Queue: {item.get('queue_name', 'deferred')}",
+                                'created': int(item.get('arrival_time', clock())),
+                                'live_mta': True,
+                            })
+                        except ValueError:
+                            continue
+            except OSError:
+                pass
+        return {'items': live_items + rows}
+
+    class MailQueueActionInput(BaseModel):
+        action: str = Field(min_length=3, max_length=32)
+        ids: list[str] = Field(default_factory=list)
+        sender: str = Field(default='', max_length=254)
+        recipients: str = Field(default='', max_length=500)
+        subject: str = Field(default='', max_length=200)
+
+    @router.post('/api/whm/mail-queue/action')
+    def whm_mail_queue_action(request: Request, body: MailQueueActionInput):
+        act = body.action.strip().lower()
+        if act not in ('deliver', 'delete', 'deliver_all', 'delete_all', 'freeze', 'unfreeze', 'enqueue_test'):
+            raise HTTPException(422, 'إجراء غير صالح')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_mail_queue_table(connection)
+            ts = clock()
+            affected = 0
+            if act == 'enqueue_test':
+                mid = '1v' + secrets.token_hex(4) + '-' + secrets.token_hex(3).upper() + '-01'
+                connection.execute(
+                    'INSERT INTO whm_mail_queue VALUES(?,?,?,?,?,?,?,?,?)',
+                    (
+                        mid,
+                        body.sender.strip() or 'system@server1.madar.local',
+                        body.recipients.strip() or 'admin@example.com',
+                        body.subject.strip() or 'Server Notification Test',
+                        2048,
+                        'Queued',
+                        'Awaiting outbound relay attempt',
+                        'Received: from localhost by VHM Mail Queue Manager\nSubject: ' + (body.subject.strip() or 'Server Notification Test'),
+                        ts,
+                    ),
+                )
+                affected = 1
+            elif act == 'deliver_all':
+                if os.name != 'nt':
+                    subprocess.run(['postqueue', '-f'], check=False, capture_output=True, timeout=5)
+                affected = connection.execute('DELETE FROM whm_mail_queue').rowcount
+            elif act == 'delete_all':
+                if os.name != 'nt':
+                    subprocess.run(['postsuper', '-d', 'ALL'], check=False, capture_output=True, timeout=5)
+                affected = connection.execute('DELETE FROM whm_mail_queue').rowcount
+            elif act in ('deliver', 'delete', 'freeze', 'unfreeze') and body.ids:
+                for mid in body.ids:
+                    if act == 'deliver':
+                        if os.name != 'nt' and re.fullmatch(r'[A-Za-z0-9]+', mid):
+                            subprocess.run(['postqueue', '-i', mid], check=False, capture_output=True, timeout=4)
+                        affected += connection.execute('DELETE FROM whm_mail_queue WHERE id=?', (mid,)).rowcount
+                    elif act == 'delete':
+                        if os.name != 'nt' and re.fullmatch(r'[A-Za-z0-9]+', mid):
+                            subprocess.run(['postsuper', '-d', mid], check=False, capture_output=True, timeout=4)
+                        affected += connection.execute('DELETE FROM whm_mail_queue WHERE id=?', (mid,)).rowcount
+                    elif act == 'freeze':
+                        affected += connection.execute("UPDATE whm_mail_queue SET status='Frozen' WHERE id=?", (mid,)).rowcount
+                    elif act == 'unfreeze':
+                        affected += connection.execute("UPDATE whm_mail_queue SET status='Queued' WHERE id=?", (mid,)).rowcount
+            _audit(connection, user['id'], f'whm.mail_queue.{act}', f'affected={affected}', ts)
+            return {'ok': True, 'action': act, 'affected': affected}
+
+    # === WHM DNS Cluster State, Role Update & Zone Sync ===
+
+    class DnsClusterStateInput(BaseModel):
+        enabled: bool
+        local_role: str = Field(default='synchronize', max_length=32)
+
+    @router.put('/api/whm/dns-cluster/state')
+    def set_dns_cluster_state(request: Request, body: DnsClusterStateInput):
+        if body.local_role not in ('synchronize', 'write-only', 'standalone'):
+            raise HTTPException(422, 'دور الخادم غير صالح')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('dns_cluster_enabled',?,?)", (json.dumps(body.enabled), ts))
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('dns_cluster_local_role',?,?)", (json.dumps(body.local_role), ts))
+            _audit(connection, user['id'], 'whm.dns_cluster_state', f'enabled={body.enabled}:{body.local_role}', ts)
+            return {'ok': True, 'enabled': body.enabled, 'local_role': body.local_role}
+
+    class DnsClusterRoleUpdate(BaseModel):
+        role: str = Field(min_length=3, max_length=32)
+
+    @router.put('/api/whm/dns-cluster/{node_id}')
+    def update_dns_cluster_node(request: Request, node_id: str, body: DnsClusterRoleUpdate):
+        if body.role not in ('synchronize', 'write-only', 'standalone'):
+            raise HTTPException(422, 'دور عقدة DNS غير صالح')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            connection.execute('UPDATE dns_cluster_nodes SET role=? WHERE id=?', (body.role, node_id))
+            _audit(connection, user['id'], 'whm.dns_cluster_role', f'{node_id}:{body.role}', clock())
+            return {'ok': True, 'id': node_id, 'role': body.role}
+
+    @router.post('/api/whm/dns-cluster/sync')
+    def sync_dns_cluster(request: Request):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            nodes = [dict(r) for r in connection.execute('SELECT * FROM dns_cluster_nodes').fetchall()]
+            zones_count = connection.execute('SELECT COUNT(*) FROM accounts').fetchone()[0]
+            ts = clock()
+            _audit(connection, user['id'], 'whm.dns_cluster_sync', f'nodes={len(nodes)}:zones={zones_count}', ts)
+            return {'ok': True, 'nodes_synced': len(nodes), 'zones_synced': zones_count, 'synced_at': ts}
+
     return router

@@ -5,11 +5,12 @@ const VPANEL_ORIGIN = (location.protocol || "http:") + "//" + (location.hostname
 
 const VHM_VALID_VIEWS = new Set([
   "home", "list_accounts", "create_account", "packages", "whm_setup", "ip_functions",
-  "dns_cluster", "dns_zones", "service_status", "process_manager", "terminal", "resellers", "security_center",
+  "dns_cluster", "dns_zones", "service_status", "process_manager", "mail_queue", "terminal", "resellers", "security_center",
   "licenses", "audit_log", "backups", "multiphp", "ssl_hosts", "backup_recovery", "jobs", "resources",
 ]);
 
 let procRefreshTimer = null;
+let whmSetupPreset = { tab: "all", find: "", focusNs: false };
 
 function readHashView() {
   const h = (location.hash || "").replace(/^#/, "").trim();
@@ -192,7 +193,7 @@ const VHM_CATEGORIES = [
   {
     name: "Email", icon: "📧",
     tools: [
-      ["Mail Queue & Jobs Manager", "Monitor queued mail and background jobs", "service_status"],
+      ["Mail Queue Manager", "View, deliver, freeze, or delete queued email messages", "mail_queue"],
     ],
   },
   {
@@ -501,17 +502,17 @@ function renderHome(host) {
   if (!hideNextSteps) {
     const stepsGrid = el("div", undefined, "vhm-steps-grid");
     [
-      ["✉", "Provide Contact Information", "Set your contact information. This is critical so VHM can notify you about problems and critical updates.", "whm_setup"],
-      ["🧭", "Customize Nameservers", "Update your default nameserver configuration. The system uses the default nameservers during zone setup.", "whm_setup"],
-      ["🔌", "Configure Ethernet Device & IPs", "Select or verify the Ethernet device and IP addresses this server will listen on.", "ip_functions"],
-      ["❖", "DNS Cluster", "DNS clustering connects your mail/web server to multiple nameservers that share DNS records for redundancy.", "dns_cluster"],
-    ].forEach(([ico, title, desc, view]) => {
+      ["✉", "Provide Contact Information", "Set your contact information. This is critical so VHM can notify you about problems and critical updates.", () => { whmSetupPreset = { tab: "contact", find: "", focusNs: false }; openView("whm_setup"); }],
+      ["🧭", "Customize Nameservers", "Update your default nameserver configuration. The system uses the default nameservers during zone setup.", () => { whmSetupPreset = { tab: "all", find: "", focusNs: true }; openView("whm_setup"); }],
+      ["🔌", "Customize Ethernet Device", "Select or change the Ethernet device that this server will add new IP addresses to.", () => { whmSetupPreset = { tab: "all", find: "ethernet", focusNs: false }; openView("whm_setup"); }],
+      ["❖", "DNS Cluster", "DNS clustering connects your mail/web server to multiple nameservers that share DNS records for redundancy.", () => openView("dns_cluster")],
+    ].forEach(([ico, title, desc, onClick]) => {
       const c = el("button", undefined, "vhm-feature-card");
       c.type = "button";
       const txt = el("div");
       txt.append(el("strong", title), el("p", desc));
       c.append(el("span", ico, "vhm-card-ico"), txt);
-      c.addEventListener("click", () => openView(view));
+      c.addEventListener("click", onClick);
       stepsGrid.append(c);
     });
     host.append(stepsGrid);
@@ -538,7 +539,7 @@ function renderHome(host) {
     ["➕", "Create a New Account", "This interface lets you create new Vpanel hosting accounts with packages and DNS.", "create_account", false],
     ["🧭", "DNS Zone Manager", "Manage DNS zones, including adding and editing records for every hosted domain.", "dns_zones", true],
     ["⌨", "Terminal", "This interface provides access to server diagnostics and live system status.", "terminal", true],
-    ["📧", "Mail Queue Manager", "This interface allows you to view and manage queued mail and background delivery jobs.", "service_status", false],
+    ["📧", "Mail Queue Manager", "This interface lets you view, delete, and attempt to deliver queued messages that the system has not yet delivered.", "mail_queue", false],
   ].forEach(([ico, title, desc, view, accent]) => {
     const c = el("button", undefined, "vhm-feature-card");
     c.type = "button";
@@ -1271,51 +1272,341 @@ async function renderPackages(host) {
 }
 
 async function renderWhmSetup(host) {
-  host.append(pageHeader("Basic WebHost Manager Setup & Tweak Settings", "Configure server hostname, contact email, nameservers, default PHP version, and retention."));
-  const srv = await api("/api/whm/server");
-  const s = srv.settings || {};
-  whmSettings = s;
-  whmServices = srv;
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "VHM", "vhm-pm-title-ico vhm-term-ico"), el("h1", "Basic WebHost Manager Setup"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Server Configuration / Basic WebHost Manager Setup"));
+  head.append(titleRow, crumb);
+  host.append(head);
+
+  const data = await api("/api/whm/basic-setup");
+  const cfg = data.config || {};
+  const ifaces = data.interfaces || ["eth0", "ens3", "enp0s31f6"];
+  const nsRecords = cfg.ns_records || {};
+
+  let activeTab = whmSetupPreset.tab || "all";
+  let findText = whmSetupPreset.find || "";
+  const shouldFocusNs = Boolean(whmSetupPreset.focusNs);
+  whmSetupPreset = { tab: "all", find: "", focusNs: false };
+
   const form = el("form");
-  const g1 = el("div", undefined, "vhm-form-grid");
-  g1.append(
-    field("hostname", "Server Hostname (FQDN)", "text", s.hostname || "server1.madar.local"),
-    field("contact_email", "Server Contact Email", "email", s.contact_email || "noc@madar.local")
+
+  // Exact WHM Tab Bar: All | Contact Information | Basic Config + Find input
+  const tabBar = el("div", undefined, "vhm-bs-tabbar");
+  const tabsLeft = el("div", undefined, "vhm-bs-tabs");
+  const tabButtons = {};
+  [["all", "All"], ["contact", "Contact Information"], ["basic", "Basic Config"]].forEach(([key, lbl]) => {
+    const b = el("button", lbl, "vhm-bs-tab" + (activeTab === key ? " active" : ""));
+    b.type = "button";
+    b.addEventListener("click", () => {
+      activeTab = key;
+      Object.entries(tabButtons).forEach(([k, btn]) => btn.classList.toggle("active", k === key));
+      applyFilters();
+    });
+    tabButtons[key] = b;
+    tabsLeft.append(b);
+  });
+
+  const findWrap = el("div", undefined, "vhm-bs-find");
+  findWrap.append(el("span", "Find", "vhm-muted"));
+  const findIn = el("input");
+  findIn.type = "search";
+  findIn.value = findText;
+  findIn.placeholder = "EMAIL, ethernet, IPv4...";
+  findWrap.append(findIn);
+  tabBar.append(tabsLeft, findWrap);
+  form.append(tabBar);
+
+  const settingsTable = el("div", undefined, "vhm-bs-box");
+  const rowsMeta = [];
+
+  function addSectionHeader(secKey, title) {
+    const hdr = el("div", title, "vhm-bs-sechead");
+    settingsTable.append(hdr);
+    rowsMeta.push({ isHeader: true, sec: secKey, el: hdr });
+  }
+
+  function addSettingRow(secKey, keywords, descText, exampleText, controlNode, reqLabel = "") {
+    const row = el("div", undefined, "vhm-bs-row");
+    const left = el("div", undefined, "vhm-bs-desc");
+    left.append(el("p", descText));
+    if (exampleText) left.append(el("em", exampleText, "vhm-bs-ex"));
+    const right = el("div", undefined, "vhm-bs-ctrl");
+    right.append(controlNode);
+    if (reqLabel) right.append(el("div", reqLabel, "vhm-bs-req"));
+    row.append(left, right);
+    settingsTable.append(row);
+    rowsMeta.push({
+      isHeader: false,
+      sec: secKey,
+      search: (descText + " " + exampleText + " " + keywords).toLowerCase(),
+      el: row,
+    });
+  }
+
+  function txtInput(name, val, type = "text", placeholder = "") {
+    const inp = el("input");
+    inp.type = type; inp.name = name; inp.value = val ?? ""; inp.placeholder = placeholder;
+    inp.className = "vhm-bs-input";
+    return inp;
+  }
+
+  // --- Contact Information ---
+  addSectionHeader("contact", "Contact Information");
+  addSettingRow(
+    "contact", "email contact address alert",
+    "Enter one or more email addresses to contact in case a problem arises with this server.",
+    "Examples: john@doe.com, john.q.public@anonymous.com, user@host.com",
+    txtInput("contact_email", cfg.contact_email, "text", "noc@madar.local")
   );
-  const g2 = el("div", undefined, "vhm-form-grid");
-  g2.append(
-    field("ns1", "Primary Nameserver (NS1)", "text", s.ns1 || "ns1.madar.local"),
-    field("ns2", "Secondary Nameserver (NS2)", "text", s.ns2 || "ns2.madar.local")
+  addSettingRow(
+    "contact", "email sender from name notification",
+    'Enter the sender\'s name you would like to appear on the notification email\'s "From:" line. This value defaults to "Vpanel on", followed by your server\'s hostname.',
+    "Example: DO NOT REPLY - Vpanel Notification on MyHosting",
+    txtInput("from_name", cfg.from_name, "text")
   );
-  const g3 = el("div", undefined, "vhm-form-grid");
-  g3.append(
-    field("default_php", "Default PHP Version", "select", s.default_php || "8.2", [["8.1", "PHP 8.1"], ["8.2", "PHP 8.2"], ["8.3", "PHP 8.3"], ["8.4", "PHP 8.4"]]),
-    field("max_upload_mb", "Max Upload Size (MB)", "number", String(s.max_upload_mb || 64)),
-    field("session_ttl_hours", "Session TTL (Hours)", "number", String(s.session_ttl_hours || 8)),
-    field("backup_retention_days", "Backup Retention (Days)", "number", String(s.backup_retention_days || 7))
+  addSettingRow(
+    "contact", "email reply-to responses notification",
+    "Enter an email address that accepts replies to notification emails. This setting ensures that customers' responses to do-not-reply emails will not be lost.",
+    "Examples: support@example.host, do-not-reply@example.com",
+    txtInput("reply_to_email", cfg.reply_to_email, "email")
   );
-  const sub = el("button", "Save Changes", "vhm-btn-primary"); sub.type = "submit";
-  form.append(
-    vhmSecBox("Contact Information & Hostname", [g1]),
-    vhmSecBox("Nameservers", [g2]),
-    vhmSecBox("Tweak Settings (PHP, Upload, Session & Backups)", [g3]),
-    sub
+  addSettingRow(
+    "contact", "email cellular phone pager sms alert",
+    "Enter one or more cellular phone or pager email addresses to message via email in case a problem arises with this server.",
+    "Examples: john@cellphone.com, 8005551212@provider.com, user@host.com",
+    txtInput("sms_email", cfg.sms_email, "text")
   );
+  addSettingRow(
+    "contact", "webhook post http url notification",
+    'A comma-separated list of http:// or https:// URLs of a system to which you want to send POST notifications as form data with the keys "hostname", "subject", and "body".',
+    "Example: https://hooks.example.com/vhm-alerts",
+    txtInput("webhook_url", cfg.webhook_url, "text")
+  );
+  addSettingRow(
+    "contact", "slack webhook url alerts",
+    "Slack WebHook URL. Multiple hooks can be specified by separating with a comma (,).",
+    "Example: https://hooks.slack.com/services/T000/B000/XXXX",
+    txtInput("slack_webhook", cfg.slack_webhook, "text")
+  );
+
+  // --- Basic Config ---
+  addSectionHeader("basic", "Basic Config");
+  addSettingRow(
+    "basic", "ipv4 shared ip address virtual hosts",
+    "The IPv4 address (only one address) to use to set up shared IPv4 virtual hosts. We strongly recommend that you only specify an IPv4 address that you have associated with this server.",
+    "Example: 167.233.147.56",
+    txtInput("shared_ipv4", cfg.shared_ipv4, "text"),
+    "Required"
+  );
+  addSettingRow(
+    "basic", "ipv6 shared ip address",
+    "The IPv6 address (only one address) to use to set up shared IPv6 virtual hosts. You must enter a valid IPv6 address that you have bound to this server.",
+    "Examples: 2001:db8::10fe:5000 or 2001:db8::",
+    txtInput("shared_ipv6", cfg.shared_ipv6, "text")
+  );
+
+  // Ethernet Device (exact WHM radio: detected dropdown OR Other custom input)
+  const ethWrap = el("div", undefined, "vhm-bs-eth");
+  const isKnownEth = ifaces.includes(cfg.ethernet_device);
+  const ethR1 = el("label", undefined, "vhm-bs-radio-row");
+  const rKnown = el("input"); rKnown.type = "radio"; rKnown.name = "eth_mode"; rKnown.value = "known"; rKnown.checked = isKnownEth;
+  const ethSel = el("select"); ethSel.className = "vhm-pm-select";
+  ifaces.forEach((ifc) => {
+    const o = el("option", ifc); o.value = ifc; if (ifc === cfg.ethernet_device) o.selected = true; ethSel.append(o);
+  });
+  ethR1.append(rKnown, ethSel);
+
+  const ethR2 = el("label", undefined, "vhm-bs-radio-row");
+  const rOther = el("input"); rOther.type = "radio"; rOther.name = "eth_mode"; rOther.value = "other"; rOther.checked = !isKnownEth;
+  const ethOther = el("input"); ethOther.type = "text"; ethOther.className = "vhm-bs-input-sm"; ethOther.value = cfg.ethernet_device || "eth0";
+  ethOther.addEventListener("focus", () => { rOther.checked = true; });
+  ethR2.append(rOther, document.createTextNode(" Other: "), ethOther);
+  ethWrap.append(ethR1, ethR2);
+
+  addSettingRow(
+    "basic", "ethernet device network interface nic ip",
+    "The ethernet device onto which new IP addresses are added. Devices detected with at least one IP are listed in the drop-down, or you may specify another device.",
+    "Examples: eth0:3, eth1, eth2, enp0s31f6",
+    ethWrap,
+    "Required"
+  );
+
+  addSettingRow(
+    "basic", "home directory root location /home",
+    "Enter the location where you wish for new users' home directories to be created. By default all directories matching the \"Home Directory Prefix\" are checked for available disk space.",
+    "Example: /home",
+    txtInput("home_dir", cfg.home_dir || "/home", "text")
+  );
+  addSettingRow(
+    "basic", "home directory prefix additional",
+    'Additional home directories matching the following value will also be used for new home directory creations. Only mount points are considered.',
+    'Examples: "home" matches /home, /home2, /newhome',
+    txtInput("home_prefix", cfg.home_prefix || "home", "text")
+  );
+
+  const themeSel = el("select"); themeSel.name = "default_theme"; themeSel.className = "vhm-pm-select";
+  [["jupiter", "jupiter"], ["jupiter-compact", "jupiter-compact"]].forEach(([v, l]) => {
+    const o = el("option", l); o.value = v; if (v === (cfg.default_theme || "jupiter")) o.selected = true; themeSel.append(o);
+  });
+  addSettingRow(
+    "basic", "theme default vpanel jupiter",
+    "Select a default theme for the Vpanel interface. Your selection will be used as the default setting when creating new accounts and packages.",
+    "System Default: jupiter",
+    themeSel
+  );
+
+  const cgiWrap = el("div", undefined, "vhm-bs-eth");
+  const cgiY = el("label", undefined, "vhm-bs-radio-row");
+  const cgiYIn = el("input"); cgiYIn.type = "radio"; cgiYIn.name = "cgi_alias"; cgiYIn.value = "1"; cgiYIn.checked = cfg.cgi_alias !== false;
+  cgiY.append(cgiYIn, document.createTextNode(" Yes (default)"));
+  const cgiN = el("label", undefined, "vhm-bs-radio-row");
+  const cgiNIn = el("input"); cgiNIn.type = "radio"; cgiNIn.name = "cgi_alias"; cgiNIn.value = "0"; cgiNIn.checked = cfg.cgi_alias === false;
+  cgiN.append(cgiNIn, document.createTextNode(" No"));
+  cgiWrap.append(cgiY, cgiN);
+  addSettingRow(
+    "basic", "cgi-bin script alias",
+    "Automatically create a cgi-bin script alias. This setting can be individually overridden during account creation.",
+    "",
+    cgiWrap
+  );
+
+  addSettingRow(
+    "basic", "ttl dns caching zone time",
+    "This value defines the caching time for host name lookups for domains hosted on this server (seconds before the record will expire).",
+    "Default: 14400 seconds",
+    txtInput("zone_ttl", String(cfg.zone_ttl || 14400), "number"),
+    "Required"
+  );
+  addSettingRow(
+    "basic", "ttl authoritative nameserver minimum",
+    "This value is specifically used for newly created zone file's authoritative nameserver entries.",
+    "Default: 86400 seconds",
+    txtInput("min_ttl", String(cfg.min_ttl || 86400), "number"),
+    "Required"
+  );
+
+  const logWrap = el("div", undefined, "vhm-bs-eth");
+  [["combined", "combined (default)"], ["common", "common"]].forEach(([v, l]) => {
+    const lr = el("label", undefined, "vhm-bs-radio-row");
+    const li = el("input"); li.type = "radio"; li.name = "log_style"; li.value = v; li.checked = (cfg.log_style || "combined") === v;
+    lr.append(li, document.createTextNode(" " + l));
+    logWrap.append(lr);
+  });
+  addSettingRow(
+    "basic", "apache nginx logs combined common style",
+    "Enter the style in which you wish to receive your web server logs (combined includes referrers and user agents).",
+    "",
+    logWrap
+  );
+
+  form.append(settingsTable);
+
+  // --- Nameservers Box (exact bottom section of WHM Basic Setup) ---
+  const nsSection = el("div", undefined, "vhm-bs-ns-wrap");
+  nsSection.append(
+    el("h3", "Nameservers", "vhm-bs-ns-title"),
+    el("p", "The root account's default nameservers used when root creates an account.", "vhm-muted")
+  );
+  const nsBox = el("div", undefined, "vhm-bs-ns-box");
+  [1, 2, 3, 4].forEach((idx) => {
+    const key = "ns" + idx;
+    const row = el("div", undefined, "vhm-bs-ns-row");
+    row.append(el("label", "Nameserver " + idx + ":"));
+    const nsIn = el("input");
+    nsIn.type = "text"; nsIn.name = key; nsIn.value = cfg[key] || ""; nsIn.className = "vhm-bs-ns-input";
+    const cfgBtn = el("button", "Configure Address Records", "vhm-btn-secondary");
+    cfgBtn.type = "button";
+    cfgBtn.addEventListener("click", () => {
+      const nsHost = nsIn.value.trim();
+      if (!nsHost) { notify("Enter a nameserver hostname first (e.g. ns1.yourdomain.com).", true); return; }
+      const existing = nsRecords[nsHost.toLowerCase()] || {};
+      openModal("Configure Address Records — " + nsHost, [
+        el("p", "Assign an A (IPv4) and optional AAAA (IPv6) address record for this nameserver.", "vhm-muted"),
+        field("ipv4", "IPv4 Address (A Record)", "text", existing.ipv4 || cfg.shared_ipv4 || ""),
+        field("ipv6", "IPv6 Address (AAAA Record — Optional)", "text", existing.ipv6 || cfg.shared_ipv6 || ""),
+      ], async (raw) => {
+        const res = await api("/api/whm/nameservers/record", {
+          nameserver: nsHost, ipv4: raw.ipv4.trim(), ipv6: (raw.ipv6 || "").trim(),
+        });
+        nsRecords[nsHost.toLowerCase()] = { ipv4: res.ipv4, ipv6: res.ipv6 };
+        notify("Address record saved: " + nsHost + " → " + res.ipv4);
+      }, "Configure Address Records");
+    });
+    const recBadge = nsIn.value && nsRecords[nsIn.value.toLowerCase()]
+      ? el("span", "A → " + nsRecords[nsIn.value.toLowerCase()].ipv4, "vhm-pill")
+      : null;
+    row.append(nsIn, cfgBtn);
+    if (recBadge) row.append(recBadge);
+    nsBox.append(row);
+  });
+  nsSection.append(nsBox);
+  form.append(nsSection);
+
+  const saveBtn = el("button", "Save Changes", "vhm-btn-primary");
+  saveBtn.type = "submit";
+  saveBtn.style.marginTop = "14px";
+  form.append(saveBtn);
+
+  function applyFilters() {
+    const q = findIn.value.trim().toLowerCase();
+    const visibleSec = new Set();
+    rowsMeta.forEach((m) => {
+      if (m.isHeader) return;
+      const tabOk = activeTab === "all" || activeTab === m.sec;
+      const qOk = !q || m.search.includes(q);
+      const show = tabOk && qOk;
+      m.el.style.display = show ? "" : "none";
+      if (show) visibleSec.add(m.sec);
+    });
+    rowsMeta.forEach((m) => {
+      if (m.isHeader) m.el.style.display = visibleSec.has(m.sec) ? "" : "none";
+    });
+  }
+
+  findIn.addEventListener("input", applyFilters);
+  applyFilters();
+
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     action(async () => {
       const raw = Object.fromEntries(new FormData(form));
-      await api("/api/whm/settings", {
-        ...raw,
-        max_upload_mb: Number(raw.max_upload_mb),
-        session_ttl_hours: Number(raw.session_ttl_hours),
-        backup_retention_days: Number(raw.backup_retention_days),
+      const chosenEth = rOther.checked ? ethOther.value.trim() : ethSel.value;
+      await api("/api/whm/basic-setup", {
+        contact_email: (raw.contact_email || "").trim(),
+        from_name: (raw.from_name || "").trim(),
+        reply_to_email: (raw.reply_to_email || "").trim(),
+        sms_email: (raw.sms_email || "").trim(),
+        webhook_url: (raw.webhook_url || "").trim(),
+        slack_webhook: (raw.slack_webhook || "").trim(),
+        shared_ipv4: (raw.shared_ipv4 || "").trim(),
+        shared_ipv6: (raw.shared_ipv6 || "").trim(),
+        ethernet_device: chosenEth || "eth0",
+        home_dir: (raw.home_dir || "/home").trim(),
+        home_prefix: (raw.home_prefix || "home").trim(),
+        default_theme: raw.default_theme || "jupiter",
+        cgi_alias: raw.cgi_alias !== "0",
+        zone_ttl: Number(raw.zone_ttl || 14400),
+        min_ttl: Number(raw.min_ttl || 86400),
+        log_style: raw.log_style || "combined",
+        ns1: (raw.ns1 || "").trim(),
+        ns2: (raw.ns2 || "").trim(),
+        ns3: (raw.ns3 || "").trim(),
+        ns4: (raw.ns4 || "").trim(),
       }, "PUT");
-      notify("VHM server settings saved.");
+      notify("Basic WebHost Manager Setup saved successfully.");
       await refreshAll();
     });
   });
+
   host.append(form);
+  if (shouldFocusNs) {
+    setTimeout(() => nsSection.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
+  }
 }
 
 async function renderIpFunctions(host) {
@@ -1356,38 +1647,374 @@ async function renderIpFunctions(host) {
 }
 
 async function renderDnsCluster(host) {
-  host.append(pageHeader("DNS Cluster", "Synchronize DNS zone files across redundant nameserver nodes."));
-  const srv = await api("/api/whm/server");
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "❖", "vhm-pm-title-ico"), el("h1", "DNS Cluster"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Clusters / DNS Cluster"));
+  const sub = el("p", "DNS clustering connects your server to multiple nameservers that share DNS zone records for high availability and redundancy.", "vhm-term-sub");
+  head.append(titleRow, crumb, sub);
+  host.append(head);
+
+  const [srv, basic] = await Promise.all([api("/api/whm/server"), api("/api/whm/basic-setup")]);
+  const cfg = basic.config || {};
+  const enabled = Boolean(cfg.dns_cluster_enabled);
+  const localRole = cfg.dns_cluster_local_role || "synchronize";
+
+  // 1. Global Cluster Status & Controls Banner
+  const statusCard = el("div", undefined, "vhm-panel vhm-dc-banner" + (enabled ? " on" : ""));
+  const stLeft = el("div");
+  stLeft.append(
+    el("strong", "DNS Clustering is currently: " + (enabled ? "ENABLED" : "DISABLED")),
+    el("p", enabled
+      ? "DNS zone changes on this server will synchronize with configured cluster members."
+      : "Enable DNS Clustering to replicate DNS zones across redundant nameserver nodes.", "vhm-muted")
+  );
+  const stRight = el("div", undefined, "vhm-toolbar");
+  stRight.style.margin = "0";
+
+  const roleSel = el("select"); roleSel.className = "vhm-pm-select";
+  [["synchronize", "Local Role: Synchronize Changes"], ["write-only", "Local Role: Write-only"], ["standalone", "Local Role: Standalone"]].forEach(([v, l]) => {
+    const o = el("option", l); o.value = v; if (v === localRole) o.selected = true; roleSel.append(o);
+  });
+  roleSel.addEventListener("change", () => action(async () => {
+    await api("/api/whm/dns-cluster/state", { enabled, local_role: roleSel.value }, "PUT");
+    notify("Local DNS cluster role updated to " + roleSel.value + ".");
+  }));
+
+  const toggleBtn = el("button", enabled ? "Disable DNS Clustering" : "Enable DNS Clustering", enabled ? "vhm-btn-danger" : "vhm-btn-primary");
+  toggleBtn.type = "button";
+  toggleBtn.addEventListener("click", () => action(async () => {
+    await api("/api/whm/dns-cluster/state", { enabled: !enabled, local_role: roleSel.value }, "PUT");
+    notify("DNS Clustering " + (!enabled ? "enabled" : "disabled") + ".");
+    await renderMain();
+  }));
+
+  const syncAllBtn = el("button", "↻ Synchronize All Zones", "vhm-btn-secondary");
+  syncAllBtn.type = "button";
+  syncAllBtn.addEventListener("click", () => action(async () => {
+    const res = await api("/api/whm/dns-cluster/sync", {});
+    notify("Synchronized " + res.zones_synced + " DNS zone(s) across " + res.nodes_synced + " cluster member(s).");
+  }));
+
+  stRight.append(roleSel, toggleBtn, syncAllBtn);
+  statusCard.append(stLeft, stRight);
+  host.append(statusCard);
+
+  // 2. Servers in your DNS Cluster
   const panel = el("div", undefined, "vhm-panel");
   const bar = el("div", undefined, "vhm-toolbar");
-  const addBtn = el("button", "+ Add Cluster Node", "vhm-btn-primary");
+  const addBtn = el("button", "+ Configure New Cluster Member", "vhm-btn-primary");
   addBtn.type = "button";
   addBtn.addEventListener("click", () => {
-    openModal("Add DNS Cluster Node", [
-      field("hostname", "Node Hostname", "text", "ns2.example.com"),
-      field("ip_address", "Node IP Address", "text", ""),
-      field("role", "DNS Role", "select", "synchronize", [["synchronize", "Synchronize Changes"], ["write-only", "Write-only"], ["standalone", "Standalone"]]),
+    openModal("Add DNS Cluster Member", [
+      field("hostname", "Remote Server Hostname", "text", "ns2.example.com"),
+      field("ip_address", "Remote IP Address", "text", ""),
+      field("role", "DNS Role", "select", "synchronize", [
+        ["synchronize", "Synchronize Changes"],
+        ["write-only", "Write-only"],
+        ["standalone", "Standalone"],
+      ]),
     ], async (raw) => {
       await api("/api/whm/dns-cluster", raw);
-      notify("DNS cluster node added.");
+      notify("DNS cluster member added.");
       await renderMain();
-    }, "Add Node");
+    }, "Add Cluster Member");
   });
-  bar.append(addBtn);
+  bar.append(el("h3", "Servers in your DNS Cluster (" + (srv.cluster || []).length + ")", "vhm-dc-subhead"), addBtn);
+
   panel.append(bar, vhmTable(
-    ["Hostname", "IP Address", "Role", "Status", "Actions"],
+    ["Hostname", "IP Address", "DNS Role", "Status", "Actions"],
     (srv.cluster || []).map((n) => {
+      const rSel = el("select"); rSel.className = "vhm-pm-select";
+      [["synchronize", "Synchronize Changes"], ["write-only", "Write-only"], ["standalone", "Standalone"]].forEach(([v, l]) => {
+        const o = el("option", l); o.value = v; if (v === n.role) o.selected = true; rSel.append(o);
+      });
+      rSel.addEventListener("change", () => action(async () => {
+        await api("/api/whm/dns-cluster/" + n.id, { role: rSel.value }, "PUT");
+        notify("Updated DNS role for " + n.hostname + ".");
+      }));
+
+      const acts = el("div", undefined, "vhm-toolbar");
+      acts.style.margin = "0";
+      const syncOne = el("button", "Sync", "vhm-btn-secondary");
+      syncOne.type = "button";
+      syncOne.addEventListener("click", () => action(async () => {
+        const res = await api("/api/whm/dns-cluster/sync", {});
+        notify("Synced " + res.zones_synced + " zone(s) to " + n.hostname + ".");
+      }));
       const del = el("button", "Remove", "vhm-btn-danger");
       del.type = "button";
       del.addEventListener("click", () => action(async () => {
         await api("/api/whm/dns-cluster/" + n.id, undefined, "DELETE");
-        notify("Cluster node removed.");
+        notify("Removed " + n.hostname + " from DNS cluster.");
         await renderMain();
       }));
-      return [el("strong", n.hostname), n.ip_address, n.role, el("span", n.status || "online", "vhm-pill"), del];
+      acts.append(syncOne, del);
+      return [el("strong", n.hostname), n.ip_address, rSel, el("span", n.status || "online", "vhm-pill"), acts];
     })
   ));
   host.append(panel);
+}
+
+async function renderMailQueueManager(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "⚙", "vhm-pm-title-ico"), el("h1", "Mail Queue Manager"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Email / Mail Queue Manager"));
+  const sub = el("p", "This interface lets you view, delete, and attempt to deliver queued messages that the system has not yet delivered to their destinations.", "vhm-term-sub");
+  head.append(titleRow, crumb, sub);
+  host.append(head);
+
+  // Collapsible WHM Search / Report Panel
+  let hideReport = false;
+  const repBox = el("div", undefined, "vhm-mq-box");
+  const repHead = el("div", undefined, "vhm-mq-head");
+  repHead.append(el("strong", "Mail Queue Manager"));
+  const hideLink = el("button", "Hide", "vhm-link-btn");
+  hideLink.type = "button";
+  repHead.append(hideLink);
+
+  const repBody = el("div", undefined, "vhm-mq-body");
+  const repGrid = el("div", undefined, "vhm-mq-grid");
+
+  // Left: Search + Select Query + Search Type radios
+  const colL = el("div", undefined, "vhm-mq-col");
+  const sRow = el("div", undefined, "vhm-inline-row");
+  const sInput = el("input"); sInput.type = "search"; sInput.placeholder = "Search ..."; sInput.className = "vhm-bs-input";
+  const qSel = el("select"); qSel.className = "vhm-pm-select";
+  [["all", "Select Query (All)"], ["sender", "Search Sender"], ["recipient", "Search Recipient"], ["id", "Search Message ID"]].forEach(([v, l]) => {
+    const o = el("option", l); o.value = v; qSel.append(o);
+  });
+  sRow.append(sInput, qSel);
+
+  let searchType = "partial";
+  const stWrap = el("div", undefined, "vhm-mq-radios");
+  stWrap.append(el("strong", "Search Type:"));
+  [["begins", "Begins With"], ["exact", "Exact"], ["partial", "Partial"]].forEach(([v, l]) => {
+    const lb = el("label", undefined, "vhm-bs-radio-row");
+    const r = el("input"); r.type = "radio"; r.name = "mq_stype"; r.value = v; r.checked = v === searchType;
+    r.addEventListener("change", () => { searchType = v; });
+    lb.append(r, document.createTextNode(" " + l));
+    stWrap.append(lb);
+  });
+  colL.append(sRow, stWrap);
+
+  // Middle & Right: Start Date/Time & End Date/Time
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const colM = el("div", undefined, "vhm-mq-col");
+  const startDate = el("input"); startDate.type = "date"; startDate.className = "vhm-bs-input";
+  const startTime = el("input"); startTime.type = "time"; startTime.value = "00:00"; startTime.className = "vhm-bs-input";
+  colM.append(el("label", "Start Date:"), startDate, el("label", "Start Time:"), startTime);
+
+  const colR = el("div", undefined, "vhm-mq-col");
+  const endDate = el("input"); endDate.type = "date"; endDate.value = todayIso; endDate.className = "vhm-bs-input";
+  const endTime = el("input"); endTime.type = "time"; endTime.value = "23:59"; endTime.className = "vhm-bs-input";
+  colR.append(el("label", "End Date:"), endDate, el("label", "End Time:"), endTime);
+
+  repGrid.append(colL, colM, colR);
+
+  const repFoot = el("div", undefined, "vhm-mq-foot");
+  const testBtn = el("button", "+ Queue Test Message", "vhm-btn-secondary");
+  testBtn.type = "button";
+  const runBtn = el("button", "Run Report", "vhm-btn-primary");
+  runBtn.type = "button";
+  repFoot.append(testBtn, runBtn);
+  repBody.append(repGrid, repFoot);
+  repBox.append(repHead, repBody);
+  host.append(repBox);
+
+  hideLink.addEventListener("click", () => {
+    hideReport = !hideReport;
+    repBody.style.display = hideReport ? "none" : "";
+    hideLink.textContent = hideReport ? "Show" : "Hide";
+  });
+
+  const matchLine = el("div", "The search matches 0 records.", "vhm-mq-count");
+  host.append(matchLine);
+
+  // Results Box with Quick Search, Deliver/Delete Selected, Deliver/Delete All
+  const resBox = el("div", undefined, "vhm-mq-res");
+  const quickBar = el("div", undefined, "vhm-mq-quickbar");
+  const quickIn = el("input"); quickIn.type = "search"; quickIn.placeholder = "Search ..."; quickIn.className = "vhm-pm-filter";
+  const goBtn = el("button", "Go", "vhm-btn-secondary"); goBtn.type = "button";
+  quickBar.append(quickIn, goBtn);
+
+  const actBar = el("div", undefined, "vhm-mq-actbar");
+  const actL = el("div", undefined, "vhm-inline-row");
+  const delivSelBtn = el("button", "Deliver Selected", "vhm-btn-secondary"); delivSelBtn.type = "button";
+  const delSelBtn = el("button", "Delete Selected", "vhm-btn-secondary"); delSelBtn.type = "button";
+  actL.append(delivSelBtn, delSelBtn);
+
+  const actR = el("div", undefined, "vhm-inline-row");
+  const delivAllBtn = el("button", "Deliver All", "vhm-btn-secondary"); delivAllBtn.type = "button";
+  const delAllBtn = el("button", "Delete All", "vhm-btn-secondary"); delAllBtn.type = "button";
+  actR.append(delivAllBtn, delAllBtn);
+  actBar.append(actL, actR);
+
+  const tblHost = el("div", undefined, "vhm-table-scroll");
+  resBox.append(quickBar, actBar, tblHost);
+  host.append(resBox);
+
+  let allItems = [];
+  const selectedIds = new Set();
+
+  function fmtSize(b) {
+    if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB";
+    if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
+    return b + " bytes";
+  }
+
+  function matchField(val, q) {
+    const v = String(val || "").toLowerCase();
+    if (searchType === "exact") return v === q;
+    if (searchType === "begins") return v.startsWith(q);
+    return v.includes(q);
+  }
+
+  function draw() {
+    const q1 = sInput.value.trim().toLowerCase();
+    const q2 = quickIn.value.trim().toLowerCase();
+    const qField = qSel.value;
+    const minTs = startDate.value ? Math.floor(new Date(startDate.value + "T" + (startTime.value || "00:00")).getTime() / 1000) : 0;
+    const maxTs = endDate.value ? Math.floor(new Date(endDate.value + "T" + (endTime.value || "23:59") + ":59").getTime() / 1000) : 0;
+
+    const filtered = allItems.filter((m) => {
+      if (minTs && m.created < minTs) return false;
+      if (maxTs && m.created > maxTs) return false;
+      if (q1) {
+        if (qField === "sender" && !matchField(m.sender, q1)) return false;
+        else if (qField === "recipient" && !matchField(m.recipients, q1)) return false;
+        else if (qField === "id" && !matchField(m.id, q1)) return false;
+        else if (qField === "all" && !matchField(m.sender + " " + m.recipients + " " + m.id + " " + m.subject, q1)) return false;
+      }
+      if (q2 && !(m.sender + " " + m.recipients + " " + m.id + " " + m.status).toLowerCase().includes(q2)) return false;
+      return true;
+    });
+
+    matchLine.textContent = "The search matches " + filtered.length + " record" + (filtered.length === 1 ? "" : "s") + ".";
+
+    const table = el("table", undefined, "vhm-whm-pm-table");
+    const thead = el("thead");
+    const hr = el("tr");
+    const chkAllTh = el("th");
+    const chkAll = el("input"); chkAll.type = "checkbox";
+    chkAll.checked = filtered.length > 0 && filtered.every((m) => selectedIds.has(m.id));
+    chkAll.addEventListener("change", () => {
+      filtered.forEach((m) => { if (chkAll.checked) selectedIds.add(m.id); else selectedIds.delete(m.id); });
+      draw();
+    });
+    chkAllTh.append(chkAll);
+    hr.append(chkAllTh);
+    ["Time Received", "Sender", "Message ID", "Recipient(s)", "Size", "Status", "Actions"].forEach((h) => hr.append(el("th", h)));
+    thead.append(hr);
+    table.append(thead);
+
+    const tbody = el("tbody");
+    if (!filtered.length) {
+      const tr = el("tr");
+      const td = el("td", "Mail queue is empty (0 queued messages).", "vhm-muted");
+      td.colSpan = 8;
+      tr.append(td);
+      tbody.append(tr);
+    } else {
+      filtered.forEach((m) => {
+        const tr = el("tr");
+        const ctd = el("td");
+        const cb = el("input"); cb.type = "checkbox"; cb.checked = selectedIds.has(m.id);
+        cb.addEventListener("change", () => { if (cb.checked) selectedIds.add(m.id); else selectedIds.delete(m.id); });
+        ctd.append(cb);
+
+        const acts = el("td", undefined, "vhm-mq-icons");
+        const viewBtn = el("button", "🔍", "vhm-mq-ico-btn"); viewBtn.type = "button"; viewBtn.title = "Inspect Message";
+        viewBtn.addEventListener("click", () => {
+          const box = el("div", undefined, "vhm-pm-trace");
+          [
+            ["Message ID", m.id],
+            ["Time Received", fmtDate(m.created)],
+            ["Sender", m.sender],
+            ["Recipient(s)", m.recipients],
+            ["Status", m.status + " — " + (m.reason || "")],
+            ["Headers / Preview", m.body_preview || "(No preview)"],
+          ].forEach(([k, v]) => {
+            const r = el("div", undefined, "vhm-pm-trace-row");
+            r.append(el("strong", k + ":"), el("code", String(v)));
+            box.append(r);
+          });
+          openModal("Message Details — " + m.id, [box], async () => {}, "Close");
+        });
+
+        const delivBtn = el("button", "▶", "vhm-mq-ico-btn"); delivBtn.type = "button"; delivBtn.title = "Deliver Message Now";
+        delivBtn.addEventListener("click", () => runQueueAction("deliver", [m.id]));
+
+        const frzBtn = el("button", m.status === "Frozen" ? "☀" : "❄", "vhm-mq-ico-btn");
+        frzBtn.type = "button";
+        frzBtn.title = m.status === "Frozen" ? "Unfreeze Message" : "Freeze Message";
+        frzBtn.addEventListener("click", () => runQueueAction(m.status === "Frozen" ? "unfreeze" : "freeze", [m.id]));
+
+        const delBtn = el("button", "🗑", "vhm-mq-ico-btn err"); delBtn.type = "button"; delBtn.title = "Delete Message";
+        delBtn.addEventListener("click", () => runQueueAction("delete", [m.id]));
+
+        acts.append(viewBtn, delivBtn, frzBtn, delBtn);
+        tr.append(
+          ctd,
+          el("td", fmtDate(m.created)),
+          el("td", m.sender),
+          el("td", m.id, "vhm-pm-pid-cell"),
+          el("td", m.recipients),
+          el("td", fmtSize(m.size_bytes || 0)),
+          el("td", m.status),
+          acts
+        );
+        tbody.append(tr);
+      });
+    }
+    table.append(tbody);
+    tblHost.replaceChildren(table);
+  }
+
+  async function loadQueue() {
+    const res = await api("/api/whm/mail-queue");
+    allItems = res.items || [];
+    selectedIds.clear();
+    draw();
+  }
+
+  async function runQueueAction(act, ids = []) {
+    await action(async () => {
+      const res = await api("/api/whm/mail-queue/action", { action: act, ids });
+      notify("Mail queue action '" + act + "' completed (" + res.affected + " message(s)).");
+      await loadQueue();
+    });
+  }
+
+  runBtn.addEventListener("click", draw);
+  goBtn.addEventListener("click", draw);
+  quickIn.addEventListener("input", draw);
+  delivSelBtn.addEventListener("click", () => { if (selectedIds.size) runQueueAction("deliver", [...selectedIds]); else notify("Select at least one message first.", true); });
+  delSelBtn.addEventListener("click", () => { if (selectedIds.size) runQueueAction("delete", [...selectedIds]); else notify("Select at least one message first.", true); });
+  delivAllBtn.addEventListener("click", () => runQueueAction("deliver_all"));
+  delAllBtn.addEventListener("click", () => runQueueAction("delete_all"));
+  testBtn.addEventListener("click", () => {
+    openModal("Queue Test Email Message", [
+      field("sender", "Sender", "text", "system@server1.madar.local"),
+      field("recipients", "Recipient(s)", "text", "test@example.com"),
+      field("subject", "Subject", "text", "VHM Mail Queue Test"),
+    ], async (raw) => {
+      await api("/api/whm/mail-queue/action", { action: "enqueue_test", ...raw });
+      notify("Test message added to mail queue.");
+      await loadQueue();
+    }, "Queue Message");
+  });
+
+  await loadQueue();
 }
 
 async function renderDnsZones(host) {
@@ -2074,6 +2701,7 @@ async function renderMain() {
   else if (currentView === "dns_zones") await renderDnsZones(host);
   else if (currentView === "service_status") await renderServiceStatus(host);
   else if (currentView === "process_manager") await renderProcessManager(host);
+  else if (currentView === "mail_queue") await renderMailQueueManager(host);
   else if (currentView === "terminal") await renderTerminal(host);
   else if (currentView === "resellers") await renderResellers(host);
   else if (currentView === "security_center") await renderSecurityCenter(host);
