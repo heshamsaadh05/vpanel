@@ -1743,4 +1743,203 @@ def build_router(
                 processed.append({'id': done['id'], 'job_type': done['job_type'], 'state': done['state']})
         return {'schedules': sched_res, 'jobs_processed': processed}
 
+    # === WHM Process Manager (Live Linux ps/proc & Windows Process Telemetry) ===
+
+    def _collect_processes() -> dict[str, Any]:
+        cpu_count = os.cpu_count() or 1
+        processes: list[dict[str, Any]] = []
+        mem_total_mb = 0.0
+        mem_used_mb = 0.0
+        cpu_percent = 0.0
+        load_avg = [0.0, 0.0, 0.0]
+
+        if os.name != 'nt':
+            try:
+                la = os.getloadavg()
+                load_avg = [round(la[0], 2), round(la[1], 2), round(la[2], 2)]
+                cpu_percent = min(100.0, round((la[0] / max(1, cpu_count)) * 100.0, 1))
+            except OSError:
+                pass
+            try:
+                meminfo: dict[str, int] = {}
+                for line in Path('/proc/meminfo').read_text(encoding='utf-8', errors='ignore').splitlines():
+                    parts = line.split(':')
+                    if len(parts) == 2:
+                        val = parts[1].strip().split()[0]
+                        if val.isdigit():
+                            meminfo[parts[0].strip()] = int(val)
+                tot_kb = meminfo.get('MemTotal', 0)
+                avail_kb = meminfo.get('MemAvailable', meminfo.get('MemFree', 0))
+                mem_total_mb = round(tot_kb / 1024.0, 1)
+                mem_used_mb = round(max(0, tot_kb - avail_kb) / 1024.0, 1)
+            except OSError:
+                pass
+            try:
+                res = subprocess.run(
+                    ['ps', '-eo', 'pid,ppid,user:32,ni,pcpu,pmem,rss,stat,etime,args', '--no-headers', '--sort=-pcpu'],
+                    capture_output=True, text=True, timeout=6,
+                )
+                if res.returncode == 0:
+                    for raw_line in res.stdout.splitlines():
+                        parts = raw_line.strip().split(None, 9)
+                        if len(parts) < 10:
+                            continue
+                        try:
+                            pid = int(parts[0])
+                            ppid = int(parts[1])
+                            pcpu = float(parts[4])
+                            pmem = float(parts[5])
+                            rss_mb = round(int(parts[6]) / 1024.0, 1)
+                        except ValueError:
+                            continue
+                        processes.append({
+                            'pid': pid,
+                            'ppid': ppid,
+                            'owner': parts[2],
+                            'priority': parts[3],
+                            'cpu': pcpu,
+                            'memory': pmem,
+                            'rss_mb': rss_mb,
+                            'state': parts[7],
+                            'elapsed': parts[8],
+                            'command': parts[9][:260],
+                        })
+                    if processes:
+                        sum_cpu = round(min(100.0, sum(p['cpu'] for p in processes) / max(1, cpu_count)), 1)
+                        if sum_cpu > 0:
+                            cpu_percent = sum_cpu
+            except (OSError, subprocess.SubprocessError):
+                pass
+        else:
+            ps_script = (
+                "$os = Get-CimInstance Win32_OperatingSystem; "
+                "$cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "
+                "$totMb = [math]::Round($os.TotalVisibleMemorySize / 1024, 1); "
+                "$freeMb = [math]::Round($os.FreePhysicalMemory / 1024, 1); "
+                "$usedMb = [math]::Round($totMb - $freeMb, 1); "
+                "$user = $env:USERNAME; "
+                "$procs = Get-Process | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 80 | ForEach-Object { "
+                "  $mb = [math]::Round($_.WorkingSet64 / 1MB, 1); "
+                "  $pmem = if ($totMb -gt 0) { [math]::Round(($mb / $totMb) * 100, 2) } else { 0 }; "
+                "  $csec = if ($_.CPU) { [math]::Round($_.CPU, 1) } else { 0 }; "
+                "  $cmd = if ($_.Path) { $_.Path } else { $_.ProcessName }; "
+                "  [PSCustomObject]@{ pid=$_.Id; ppid=0; owner=$user; priority=([string]$_.BasePriority); cpu=$csec; memory=$pmem; rss_mb=$mb; state=($(if($_.Responding){'R'}else{'D'})); elapsed='live'; command=$cmd } "
+                "}; "
+                "[PSCustomObject]@{ cpu_percent=([double]$cpu); mem_total_mb=$totMb; mem_used_mb=$usedMb; processes=$procs } | ConvertTo-Json -Depth 3 -Compress"
+            )
+            try:
+                res = subprocess.run(
+                    ['powershell', '-NoProfile', '-Command', ps_script],
+                    capture_output=True, text=True, timeout=8,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    data = json.loads(res.stdout.strip())
+                    cpu_percent = round(float(data.get('cpu_percent') or 0.0), 1)
+                    mem_total_mb = float(data.get('mem_total_mb') or 0.0)
+                    mem_used_mb = float(data.get('mem_used_mb') or 0.0)
+                    raw_procs = data.get('processes') or []
+                    if isinstance(raw_procs, dict):
+                        raw_procs = [raw_procs]
+                    load_est = round((cpu_percent / 100.0) * cpu_count, 2)
+                    load_avg = [load_est, load_est, load_est]
+                    for p in raw_procs:
+                        processes.append({
+                            'pid': int(p.get('pid', 0)),
+                            'ppid': int(p.get('ppid', 0)),
+                            'owner': str(p.get('owner') or 'system'),
+                            'priority': str(p.get('priority') or '8'),
+                            'cpu': float(p.get('cpu') or 0.0),
+                            'memory': float(p.get('memory') or 0.0),
+                            'rss_mb': float(p.get('rss_mb') or 0.0),
+                            'state': str(p.get('state') or 'R'),
+                            'elapsed': str(p.get('elapsed') or 'live'),
+                            'command': str(p.get('command') or '')[:260],
+                        })
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+
+        users = sorted({p['owner'] for p in processes if p.get('owner')})
+        mem_percent = round((mem_used_mb / mem_total_mb) * 100.0, 1) if mem_total_mb > 0 else 0.0
+        running = sum(1 for p in processes if str(p.get('state', '')).startswith('R'))
+        sleeping = sum(1 for p in processes if str(p.get('state', '')).startswith(('S', 'I')))
+        zombie = sum(1 for p in processes if str(p.get('state', '')).startswith('Z'))
+        return {
+            'summary': {
+                'cpu_percent': cpu_percent,
+                'cpu_cores': cpu_count,
+                'load_avg': load_avg,
+                'mem_total_mb': mem_total_mb,
+                'mem_used_mb': mem_used_mb,
+                'mem_percent': mem_percent,
+                'total_processes': len(processes),
+                'running': running,
+                'sleeping': sleeping,
+                'zombie': zombie,
+                'os': 'linux' if os.name != 'nt' else 'windows',
+                'panel_pid': os.getpid(),
+            },
+            'users': users,
+            'processes': processes[:200],
+        }
+
+    class ProcessKillInput(BaseModel):
+        force: bool = False
+
+    class KillUserInput(BaseModel):
+        owner: str = Field(min_length=1, max_length=64)
+
+    @router.get('/api/whm/processes')
+    def list_whm_processes(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+        return _collect_processes()
+
+    @router.post('/api/whm/processes/{pid}/kill')
+    def kill_whm_process(request: Request, pid: int, body: ProcessKillInput | None = None):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            protected = {0, 1, os.getpid(), os.getppid()}
+            if pid in protected or pid <= 1:
+                raise HTTPException(409, 'لا يمكن إنهاء عملية النظام الأساسية أو عملية لوحة التحكم نفسها')
+            force = bool(body.force) if body else False
+            if os.name != 'nt':
+                import signal
+                sig = signal.SIGKILL if force else signal.SIGTERM
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError as exc:
+                    raise HTTPException(404, 'العملية غير موجودة أو انتهت بالفعل') from exc
+                except PermissionError as exc:
+                    raise HTTPException(403, 'لا توجد صلاحية لإنهاء هذه العملية') from exc
+            else:
+                cmd = ['taskkill', '/PID', str(pid)] + (['/F'] if force else [])
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                if res.returncode != 0:
+                    raise HTTPException(422, f'تعذر إنهاء العملية: {(res.stderr or res.stdout).strip()[:160]}')
+            _audit(connection, user['id'], 'whm.process.kill', f'pid={pid}:force={force}', clock())
+            return {'ok': True, 'pid': pid, 'force': force}
+
+    @router.post('/api/whm/processes/kill-user')
+    def kill_whm_user_processes(request: Request, body: KillUserInput):
+        owner = body.owner.strip()
+        if owner.lower() in ('root', 'system', 'nt authority\\system', 'administrator'):
+            raise HTTPException(409, 'لا يمكن إنهاء عمليات المستخدم الأساسي للنظام (root)')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            if os.name == 'nt':
+                raise HTTPException(422, 'إنهاء جميع عمليات مستخدم محدد متاح على خوادم Linux')
+            res = subprocess.run(['pkill', '-TERM', '-u', owner], capture_output=True, text=True, timeout=6)
+            if res.returncode not in (0, 1):
+                raise HTTPException(422, f'تعذر إنهاء عمليات المستخدم {owner}: {res.stderr.strip()}')
+            _audit(connection, user['id'], 'whm.process.kill_user', owner, clock())
+            return {'ok': True, 'owner': owner}
+
     return router
