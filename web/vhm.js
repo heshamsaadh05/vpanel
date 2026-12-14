@@ -6,6 +6,7 @@ const VPANEL_ORIGIN = (location.protocol || "http:") + "//" + (location.hostname
 const VHM_VALID_VIEWS = new Set([
   "home", "list_accounts", "create_account", "packages", "whm_setup", "tweak_settings",
   "change_hostname", "resolver_config", "ip_functions",
+  "security_advisor", "brute_force", "host_access", "ssh_tweak", "password_strength",
   "dns_cluster", "dns_zones", "service_status", "process_manager", "mail_queue",
   "email_deliverability", "mail_reports", "mail_troubleshooter",
   "terminal", "resellers", "security_center",
@@ -59,8 +60,12 @@ const VHM_CATEGORIES = [
   {
     name: "Security Center", icon: "🛡",
     tools: [
-      ["Two-Factor Authentication", "Manage TOTP MFA and recovery codes", "security_center"],
-      ["Active Sessions", "Inspect and revoke active admin sessions", "security_center"],
+      ["Security Advisor", "Run automated security checks and view server hardening advice", "security_advisor"],
+      ["cPHulk Brute Force Protection", "Configure brute force lockouts, IP whitelist/blacklist, and history", "brute_force"],
+      ["Host Access Control", "Allow or deny IP access to SSH, VHM, Vpanel, MariaDB, and Nginx", "host_access"],
+      ["SSH Password Authorization Tweak", "Enable or disable SSH password authentication and root login policy", "ssh_tweak"],
+      ["Password Strength Configuration", "Configure minimum required password strength scores (0–100)", "password_strength"],
+      ["Two-Factor Authentication", "Manage TOTP MFA and active admin sessions", "security_center"],
       ["Security Audit", "Track security and login events", "audit_log"],
     ],
   },
@@ -3548,6 +3553,313 @@ async function renderResolverConfig(host) {
   renderIntro();
 }
 
+async function renderSecurityAdvisor(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "🛡", "vhm-pm-title-ico"), el("h1", "Security Advisor"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn"); homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Security Center / Security Advisor"));
+  head.append(titleRow, crumb);
+  host.append(head);
+
+  const data = await api("/api/whm/security/advisor");
+  const s = data.summary || {};
+
+  const topBar = el("div", undefined, "vhm-panel vhm-sa-summary");
+  const badges = el("div", undefined, "vhm-inline-row");
+  badges.append(
+    el("span", "✓ Passed: " + (s.ok || 0), "vhm-sa-badge ok"),
+    el("span", "⚠ Warnings: " + (s.warn || 0), "vhm-sa-badge warn"),
+    el("span", "✕ Critical: " + (s.crit || 0), "vhm-sa-badge crit")
+  );
+  const rescanBtn = el("button", "↻ Scan Again", "vhm-btn-primary"); rescanBtn.type = "button";
+  rescanBtn.addEventListener("click", () => action(() => renderMain()));
+  topBar.append(badges, rescanBtn);
+  host.append(topBar);
+
+  const list = el("div", undefined, "vhm-sa-list");
+  (data.checks || []).forEach((c) => {
+    const card = el("div", undefined, "vhm-sa-card " + c.severity);
+    const left = el("div");
+    const ico = c.severity === "ok" ? "✓" : (c.severity === "crit" ? "✕" : "⚠");
+    left.append(
+      el("strong", ico + "  " + c.title),
+      el("p", c.detail)
+    );
+    const actBtn = el("button", c.action_label || "Configure", "vhm-btn-secondary");
+    actBtn.type = "button";
+    actBtn.addEventListener("click", () => openView(c.action_view));
+    card.append(left, actBtn);
+    list.append(card);
+  });
+  host.append(list);
+}
+
+async function renderBruteForce(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "🛡", "vhm-pm-title-ico"), el("h1", "cPHulk Brute Force Protection"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn"); homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Security Center / cPHulk Brute Force Protection"));
+  head.append(titleRow, crumb);
+  host.append(head);
+
+  let data = await api("/api/whm/security/bruteforce");
+  let tab = "config";
+  const tabHost = el("div");
+  const bodyHost = el("div");
+  host.append(tabHost, bodyHost);
+
+  async function reload() {
+    data = await api("/api/whm/security/bruteforce");
+    draw();
+  }
+
+  function draw() {
+    tabHost.replaceChildren(vhmSubtabs([
+      ["config", "Configuration Settings"],
+      ["whitelist", "Whitelist Management (" + (data.whitelist || []).length + ")"],
+      ["blacklist", "Blacklist Management (" + (data.blacklist || []).length + ")"],
+      ["history", "History Reports (" + (data.failures || []).length + ")"],
+    ], tab, (t) => { tab = t; draw(); }));
+
+    const cfg = data.config || {};
+    if (tab === "config") {
+      const panel = el("div", undefined, "vhm-panel");
+      const statusBanner = el("div", undefined, "vhm-dc-banner" + (cfg.enabled ? " on" : ""));
+      statusBanner.style.padding = "12px 14px";
+      statusBanner.style.marginBottom = "16px";
+      statusBanner.append(
+        el("strong", "cPHulk Brute Force Protection is currently: " + (cfg.enabled ? "ENABLED" : "DISABLED")),
+        (() => {
+          const b = el("button", cfg.enabled ? "Disable Protection" : "Enable Protection", cfg.enabled ? "vhm-btn-danger" : "vhm-btn-primary");
+          b.type = "button";
+          b.addEventListener("click", () => action(async () => {
+            await api("/api/whm/security/bruteforce", { ...cfg, enabled: !cfg.enabled }, "PUT");
+            notify("Brute Force Protection " + (!cfg.enabled ? "enabled" : "disabled") + ".");
+            await reload();
+          }));
+          return b;
+        })()
+      );
+
+      const form = el("form");
+      const g = el("div", undefined, "vhm-form-grid");
+      g.append(
+        field("max_ip_failures", "Max Failures per IP Address", "number", String(cfg.max_ip_failures || 8)),
+        field("max_account_failures", "Max Failures per Account", "number", String(cfg.max_account_failures || 15)),
+        field("lockout_minutes", "IP Lockout Duration (Minutes)", "number", String(cfg.lockout_minutes || 10)),
+        field("block_ip_on_brute", "Block IP at Firewall on Brute Force", "select", cfg.block_ip_on_brute ? "1" : "0", [["1", "Yes (Recommended)"], ["0", "No"]])
+      );
+      const sub = el("button", "Save Settings", "vhm-btn-primary"); sub.type = "submit";
+      form.append(g, sub);
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        action(async () => {
+          const raw = Object.fromEntries(new FormData(form));
+          await api("/api/whm/security/bruteforce", {
+            enabled: Boolean(cfg.enabled),
+            max_ip_failures: Number(raw.max_ip_failures),
+            max_account_failures: Number(raw.max_account_failures),
+            lockout_minutes: Number(raw.lockout_minutes),
+            block_ip_on_brute: raw.block_ip_on_brute === "1",
+          }, "PUT");
+          notify("Brute Force configuration saved.");
+          await reload();
+        });
+      });
+      panel.append(statusBanner, form);
+      bodyHost.replaceChildren(panel);
+    } else if (tab === "whitelist" || tab === "blacklist") {
+      const items = data[tab] || [];
+      const panel = el("div", undefined, "vhm-panel");
+      const form = el("form", undefined, "vhm-toolbar");
+      const ipIn = el("input"); ipIn.type = "text"; ipIn.required = true; ipIn.placeholder = "IP or CIDR (e.g. 203.0.113.10 or 198.51.100.0/24)"; ipIn.className = "vhm-filter-input";
+      const cmtIn = el("input"); cmtIn.type = "text"; cmtIn.placeholder = "Comment (optional)"; cmtIn.className = "vhm-filter-input";
+      const addBtn = el("button", "+ Add to " + (tab === "whitelist" ? "Whitelist" : "Blacklist"), "vhm-btn-primary"); addBtn.type = "submit";
+      form.append(ipIn, cmtIn, addBtn);
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        action(async () => {
+          await api("/api/whm/security/bruteforce/ip", { list_type: tab, cidr: ipIn.value.trim(), comment: cmtIn.value.trim() });
+          notify("Added " + ipIn.value.trim() + " to " + tab + ".");
+          await reload();
+        });
+      });
+      panel.append(form, vhmTable(
+        ["IP / CIDR", "Comment", "Added", "Actions"],
+        items.map((it) => {
+          const del = el("button", "Delete", "vhm-btn-danger"); del.type = "button";
+          del.addEventListener("click", () => action(async () => {
+            await api("/api/whm/security/bruteforce/ip/" + it.id, undefined, "DELETE");
+            notify("Entry removed.");
+            await reload();
+          }));
+          return [el("strong", it.cidr), it.comment || "—", fmtDate(it.created), del];
+        })
+      ));
+      bodyHost.replaceChildren(panel);
+    } else {
+      const panel = el("div", undefined, "vhm-panel");
+      const bar = el("div", undefined, "vhm-toolbar");
+      const flushBtn = el("button", "Flush Active Lockouts", "vhm-btn-danger"); flushBtn.type = "button";
+      flushBtn.addEventListener("click", () => action(async () => {
+        const res = await api("/api/whm/security/bruteforce/flush", {});
+        notify("Cleared " + res.removed + " lockout record(s).");
+        await reload();
+      }));
+      bar.append(flushBtn);
+      panel.append(bar, vhmTable(
+        ["Address / Bucket", "Failed Attempts", "Locked Until"],
+        (data.failures || []).map((f) => [el("strong", f.address), String(f.attempts), fmtDate(f.until_time)])
+      ));
+      bodyHost.replaceChildren(panel);
+    }
+  }
+  draw();
+}
+
+async function renderHostAccess(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "🛡", "vhm-pm-title-ico"), el("h1", "Host Access Control"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn"); homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Security Center / Host Access Control"));
+  const sub = el("p", "Allow or deny access to specific server daemons (SSH, VHM, Vpanel, MariaDB, Nginx) by IP address or CIDR block.", "vhm-term-sub");
+  head.append(titleRow, crumb, sub);
+  host.append(head);
+
+  const data = await api("/api/whm/security/host-access");
+  const panel = el("div", undefined, "vhm-panel");
+  const form = el("form", undefined, "vhm-toolbar");
+  const dSel = el("select"); dSel.className = "vhm-pm-select";
+  ["sshd", "vhm", "vpanel", "mariadb", "nginx", "ftpd", "ALL"].forEach((d) => { const o = el("option", d); o.value = d; dSel.append(o); });
+  const ipIn = el("input"); ipIn.type = "text"; ipIn.required = true; ipIn.placeholder = "ALL or IP/CIDR (e.g. 203.0.113.0/24)"; ipIn.className = "vhm-filter-input";
+  const aSel = el("select"); aSel.className = "vhm-pm-select";
+  [["allow", "allow"], ["deny", "deny"]].forEach(([v, l]) => { const o = el("option", l); o.value = v; aSel.append(o); });
+  const cIn = el("input"); cIn.type = "text"; cIn.placeholder = "Comment"; cIn.className = "vhm-pm-filter";
+  const addBtn = el("button", "+ Save Rule", "vhm-btn-primary"); addBtn.type = "submit";
+  form.append(dSel, ipIn, aSel, cIn, addBtn);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    action(async () => {
+      await api("/api/whm/security/host-access", { daemon: dSel.value, access_list: ipIn.value.trim(), action: aSel.value, comment: cIn.value.trim() });
+      notify("Host Access rule added.");
+      await renderMain();
+    });
+  });
+
+  panel.append(form, vhmTable(
+    ["Daemon", "Access List", "Action", "Comment", "Actions"],
+    (data.rules || []).map((r) => {
+      const del = el("button", "Delete", "vhm-btn-danger"); del.type = "button";
+      del.addEventListener("click", () => action(async () => {
+        await api("/api/whm/security/host-access/" + r.id, undefined, "DELETE");
+        notify("Rule removed.");
+        await renderMain();
+      }));
+      return [el("strong", r.daemon), r.access_list, el("span", r.action, "vhm-pill" + (r.action === "deny" ? " err" : "")), r.comment || "—", del];
+    })
+  ));
+  host.append(panel);
+}
+
+async function renderSshTweak(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "🔑", "vhm-pm-title-ico"), el("h1", "SSH Password Authorization Tweak"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn"); homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Security Center / SSH Password Authorization Tweak"));
+  head.append(titleRow, crumb);
+  host.append(head);
+
+  const data = await api("/api/whm/security/ssh");
+  const cfg = data.config || {};
+  const panel = el("div", undefined, "vhm-panel");
+  panel.append(
+    el("p", "SSH password authentication is currently: " + (cfg.password_auth ? "ENABLED" : "DISABLED") + " (Port " + (cfg.ssh_port || 22) + ").", "vhm-ed-bluebox"),
+    el("p", "Warning: Before disabling SSH password authentication, verify that your SSH public key is installed in /root/.ssh/authorized_keys.", "vhm-muted")
+  );
+  const form = el("form");
+  const g = el("div", undefined, "vhm-form-grid");
+  g.append(
+    field("password_auth", "SSH Password Authentication", "select", cfg.password_auth ? "1" : "0", [["1", "Enabled (Allow Password Login)"], ["0", "Disabled (SSH Key Only)"]]),
+    field("permit_root_login", "PermitRootLogin Policy", "select", cfg.permit_root_login || "yes", [["yes", "yes (Allow Password & Key)"], ["prohibit-password", "prohibit-password (Key Only)"], ["no", "no (Disable Root SSH)"]])
+  );
+  const btn = el("button", "Apply SSH Policy", "vhm-btn-primary"); btn.type = "submit";
+  form.append(g, btn);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    action(async () => {
+      const raw = Object.fromEntries(new FormData(form));
+      const res = await api("/api/whm/security/ssh", { password_auth: raw.password_auth === "1", permit_root_login: raw.permit_root_login }, "PUT");
+      notify("SSH security policy saved" + (res.os_applied ? " and applied to sshd." : "."));
+      await renderMain();
+    });
+  });
+  panel.append(form);
+  host.append(panel);
+}
+
+async function renderPasswordStrength(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "🔒", "vhm-pm-title-ico"), el("h1", "Password Strength Configuration"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn"); homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Security Center / Password Strength Configuration"));
+  const sub = el("p", "Set minimum required password strength scores (0–100) for all VHM and Vpanel password operations.", "vhm-term-sub");
+  head.append(titleRow, crumb, sub);
+  host.append(head);
+
+  const data = await api("/api/whm/security/password-strength");
+  const policies = { ...(data.policies || {}) };
+  const panel = el("div", undefined, "vhm-panel");
+  const form = el("form");
+
+  [
+    ["default", "Default Required Password Strength"],
+    ["create_account", "Create a New Account (VHM)"],
+    ["email_accounts", "Email Accounts (Vpanel)"],
+    ["ftp_accounts", "FTP Accounts (Vpanel)"],
+    ["mysql_users", "MariaDB / MySQL Database Users"],
+    ["subusers", "Team Subusers (User Manager)"],
+  ].forEach(([key, lbl]) => {
+    const row = el("div", undefined, "vhm-ps-row");
+    const valBadge = el("strong", String(policies[key] ?? 65) + " / 100");
+    const slider = el("input");
+    slider.type = "range"; slider.min = "0"; slider.max = "100"; slider.value = String(policies[key] ?? 65);
+    slider.addEventListener("input", () => {
+      policies[key] = Number(slider.value);
+      valBadge.textContent = slider.value + " / 100";
+    });
+    row.append(el("span", lbl), slider, valBadge);
+    form.append(row);
+  });
+
+  const btn = el("button", "Save", "vhm-btn-primary"); btn.type = "submit";
+  btn.style.marginTop = "14px";
+  form.append(btn);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    action(async () => {
+      await api("/api/whm/security/password-strength", { policies }, "PUT");
+      notify("Password strength policies saved.");
+    });
+  });
+  panel.append(form);
+  host.append(panel);
+}
+
 async function renderMain() {
   clearInterval(procRefreshTimer);
   procRefreshTimer = null;
@@ -3561,6 +3873,11 @@ async function renderMain() {
   else if (currentView === "tweak_settings") await renderTweakSettings(host);
   else if (currentView === "change_hostname") await renderChangeHostname(host);
   else if (currentView === "resolver_config") await renderResolverConfig(host);
+  else if (currentView === "security_advisor") await renderSecurityAdvisor(host);
+  else if (currentView === "brute_force") await renderBruteForce(host);
+  else if (currentView === "host_access") await renderHostAccess(host);
+  else if (currentView === "ssh_tweak") await renderSshTweak(host);
+  else if (currentView === "password_strength") await renderPasswordStrength(host);
   else if (currentView === "ip_functions") await renderIpFunctions(host);
   else if (currentView === "dns_cluster") await renderDnsCluster(host);
   else if (currentView === "dns_zones") await renderDnsZones(host);

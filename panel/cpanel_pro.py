@@ -2906,4 +2906,316 @@ def build_router(
             dns_ok = False
         return {'ok': True, 'resolvers': cleaned, 'resolv_conf': content, 'os_applied': os_applied, 'dns_test_ok': dns_ok}
 
+    # === WHM Security Center: Advisor, Brute Force (cPHulk), Host Access, SSH Tweak, Password Strength ===
+
+    def _ensure_security_center_tables(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS whm_security_ips('
+            'id TEXT PRIMARY KEY, list_type TEXT NOT NULL, cidr TEXT NOT NULL, '
+            'comment TEXT NOT NULL DEFAULT "", created INTEGER NOT NULL)'
+        )
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS whm_host_access('
+            'id TEXT PRIMARY KEY, daemon TEXT NOT NULL, access_list TEXT NOT NULL, '
+            'action TEXT NOT NULL, comment TEXT NOT NULL DEFAULT "", created INTEGER NOT NULL)'
+        )
+
+    @router.get('/api/whm/security/advisor')
+    def whm_security_advisor(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_security_center_tables(connection)
+            mfa_row = connection.execute('SELECT 1 FROM user_mfa WHERE user_id=? AND secret_enc IS NOT NULL', (user['id'],)).fetchone()
+            tweak_row = connection.execute("SELECT value_json FROM whm_settings WHERE key='tweak_settings'").fetchone()
+            tweaks = {**TWEAK_DEFAULTS, **(json.loads(tweak_row['value_json']) if tweak_row else {})}
+            bf_row = connection.execute("SELECT value_json FROM whm_settings WHERE key='bruteforce_config'").fetchone()
+            bf = json.loads(bf_row['value_json']) if bf_row else {'enabled': True, 'max_ip_failures': 8, 'lockout_minutes': 10}
+            ssl_cnt = connection.execute('SELECT COUNT(*) FROM ssl_certificates').fetchone()[0]
+            acct_cnt = connection.execute('SELECT COUNT(*) FROM accounts').fetchone()[0]
+            failures_cnt = connection.execute('SELECT COUNT(*) FROM login_failures').fetchone()[0]
+
+        checks: list[dict[str, Any]] = []
+        checks.append({
+            'severity': 'ok' if mfa_row else 'warn',
+            'title': 'Two-Factor Authentication (2FA) for VHM Root/Admin',
+            'detail': 'TOTP Two-Factor Authentication is enabled on your administrator account.' if mfa_row else 'Enable 2FA in Security Center to protect root VHM logins against credential theft.',
+            'action_view': 'security_center',
+            'action_label': 'Manage 2FA',
+        })
+        checks.append({
+            'severity': 'ok' if bf.get('enabled', True) else 'crit',
+            'title': 'Brute Force Protection (cPHulk)',
+            'detail': f"Active — blocking IPs after {bf.get('max_ip_failures', 8)} failed attempts ({failures_cnt} active lockout record(s))." if bf.get('enabled', True) else 'Brute force protection is DISABLED! Enable it immediately to block password-guessing attacks.',
+            'action_view': 'brute_force',
+            'action_label': 'Configure Brute Force',
+        })
+        checks.append({
+            'severity': 'ok' if tweaks.get('hide_php_header', True) else 'warn',
+            'title': 'PHP Information Disclosure (expose_php)',
+            'detail': 'PHP X-Powered-By header is hidden (expose_php = Off).' if tweaks.get('hide_php_header', True) else 'PHP X-Powered-By header is exposed. Disable it in Tweak Settings.',
+            'action_view': 'tweak_settings',
+            'action_label': 'Open Tweak Settings',
+        })
+        checks.append({
+            'severity': 'ok' if not tweaks.get('allow_remote_sql', False) else 'warn',
+            'title': 'MariaDB / MySQL Remote Access',
+            'detail': 'Remote SQL connections are restricted to localhost.' if not tweaks.get('allow_remote_sql', False) else 'Remote SQL access is enabled. Restrict port 3306 via Host Access Control.',
+            'action_view': 'host_access',
+            'action_label': 'Host Access Control',
+        })
+        checks.append({
+            'severity': 'ok' if (acct_cnt == 0 or ssl_cnt >= acct_cnt) else 'warn',
+            'title': 'SSL/TLS Coverage for Hosted Accounts',
+            'detail': f'{ssl_cnt} SSL certificate(s) installed across {acct_cnt} hosting account(s).',
+            'action_view': 'ssl_hosts',
+            'action_label': 'Manage SSL Hosts',
+        })
+        # Check live SSH password auth on Linux
+        ssh_pw_enabled = True
+        if os.name != 'nt' and Path('/etc/ssh/sshd_config').is_file():
+            txt = Path('/etc/ssh/sshd_config').read_text(encoding='utf-8', errors='ignore')
+            if re.search(r'^\s*PasswordAuthentication\s+no\b', txt, re.MULTILINE | re.IGNORECASE):
+                ssh_pw_enabled = False
+        checks.append({
+            'severity': 'ok' if not ssh_pw_enabled else 'warn',
+            'title': 'SSH Password Authentication',
+            'detail': 'SSH password authentication is disabled (key-only authentication active).' if not ssh_pw_enabled else 'SSH password authentication is currently enabled. Consider adding SSH keys and disabling password auth.',
+            'action_view': 'ssh_tweak',
+            'action_label': 'Configure SSH',
+        })
+        counts = {
+            'ok': sum(1 for c in checks if c['severity'] == 'ok'),
+            'warn': sum(1 for c in checks if c['severity'] == 'warn'),
+            'crit': sum(1 for c in checks if c['severity'] == 'crit'),
+        }
+        return {'summary': counts, 'checks': checks, 'scanned_at': clock()}
+
+    @router.get('/api/whm/security/bruteforce')
+    def get_whm_bruteforce(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_security_center_tables(connection)
+            row = connection.execute("SELECT value_json FROM whm_settings WHERE key='bruteforce_config'").fetchone()
+            cfg = json.loads(row['value_json']) if row else {
+                'enabled': True, 'max_ip_failures': 8, 'max_account_failures': 15,
+                'lockout_minutes': 10, 'block_ip_on_brute': True,
+            }
+            ips = [dict(r) for r in connection.execute('SELECT * FROM whm_security_ips ORDER BY created DESC').fetchall()]
+            failures = [dict(r) for r in connection.execute('SELECT * FROM login_failures ORDER BY until_time DESC LIMIT 50').fetchall()]
+        return {
+            'config': cfg,
+            'whitelist': [i for i in ips if i['list_type'] == 'whitelist'],
+            'blacklist': [i for i in ips if i['list_type'] == 'blacklist'],
+            'failures': failures,
+        }
+
+    class BruteForceConfigInput(BaseModel):
+        enabled: bool = True
+        max_ip_failures: int = Field(default=8, ge=3, le=100)
+        max_account_failures: int = Field(default=15, ge=3, le=200)
+        lockout_minutes: int = Field(default=10, ge=1, le=1440)
+        block_ip_on_brute: bool = True
+
+    @router.put('/api/whm/security/bruteforce')
+    def put_whm_bruteforce(request: Request, body: BruteForceConfigInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            payload = body.model_dump()
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('bruteforce_config',?,?)", (json.dumps(payload), ts))
+            _audit(connection, user['id'], 'whm.bruteforce.config', f"enabled={body.enabled}", ts)
+            return {'ok': True, 'config': payload}
+
+    class SecurityIpInput(BaseModel):
+        list_type: str = Field(min_length=5, max_length=16)
+        cidr: str = Field(min_length=3, max_length=64)
+        comment: str = Field(default='', max_length=180)
+
+    @router.post('/api/whm/security/bruteforce/ip')
+    def add_whm_security_ip(request: Request, body: SecurityIpInput):
+        if body.list_type not in ('whitelist', 'blacklist'):
+            raise HTTPException(422, 'نوع القائمة يجب أن يكون whitelist أو blacklist')
+        try:
+            clean = str(ipaddress.ip_network(body.cidr.strip(), strict=False))
+        except ValueError as exc:
+            raise HTTPException(422, 'عنوان IP أو CIDR غير صالح') from exc
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_security_center_tables(connection)
+            ts = clock()
+            iid = secrets.token_hex(12)
+            connection.execute('INSERT INTO whm_security_ips VALUES(?,?,?,?,?)', (iid, body.list_type, clean, body.comment.strip(), ts))
+            _audit(connection, user['id'], f'whm.bruteforce.{body.list_type}_add', clean, ts)
+            return {'ok': True, 'id': iid, 'cidr': clean}
+
+    @router.delete('/api/whm/security/bruteforce/ip/{item_id}')
+    def delete_whm_security_ip(request: Request, item_id: str):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_security_center_tables(connection)
+            connection.execute('DELETE FROM whm_security_ips WHERE id=?', (item_id,))
+            return {'ok': True}
+
+    @router.post('/api/whm/security/bruteforce/flush')
+    def flush_whm_bruteforce(request: Request):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            removed = connection.execute('DELETE FROM login_failures').rowcount
+            _audit(connection, user['id'], 'whm.bruteforce.flush', f'removed={removed}', clock())
+            return {'ok': True, 'removed': removed}
+
+    @router.get('/api/whm/security/host-access')
+    def get_whm_host_access(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_security_center_tables(connection)
+            rows = [dict(r) for r in connection.execute('SELECT * FROM whm_host_access ORDER BY created DESC').fetchall()]
+        return {'rules': rows}
+
+    class HostAccessRuleInput(BaseModel):
+        daemon: str = Field(min_length=2, max_length=32)
+        access_list: str = Field(min_length=2, max_length=64)
+        action: str = Field(min_length=4, max_length=10)
+        comment: str = Field(default='', max_length=180)
+
+    @router.post('/api/whm/security/host-access')
+    def add_whm_host_access(request: Request, body: HostAccessRuleInput):
+        if body.action.lower() not in ('allow', 'deny'):
+            raise HTTPException(422, 'الإجراء يجب أن يكون allow أو deny')
+        daemon = body.daemon.strip()
+        if daemon not in ('ALL', 'sshd', 'vhm', 'vpanel', 'mariadb', 'nginx', 'ftpd'):
+            raise HTTPException(422, 'الخدمة غير مدعومة')
+        acc = body.access_list.strip()
+        if acc.upper() != 'ALL':
+            try:
+                acc = str(ipaddress.ip_network(acc, strict=False))
+            except ValueError as exc:
+                raise HTTPException(422, 'أدخل ALL أو عنوان IP/CIDR صالح') from exc
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_security_center_tables(connection)
+            ts = clock()
+            rid = secrets.token_hex(12)
+            connection.execute('INSERT INTO whm_host_access VALUES(?,?,?,?,?,?)', (rid, daemon, acc, body.action.lower(), body.comment.strip(), ts))
+            _audit(connection, user['id'], 'whm.host_access.add', f'{daemon}:{acc}:{body.action.lower()}', ts)
+            return {'ok': True, 'id': rid}
+
+    @router.delete('/api/whm/security/host-access/{rule_id}')
+    def delete_whm_host_access(request: Request, rule_id: str):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_security_center_tables(connection)
+            connection.execute('DELETE FROM whm_host_access WHERE id=?', (rule_id,))
+            return {'ok': True}
+
+    @router.get('/api/whm/security/ssh')
+    def get_whm_ssh_config(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            row = connection.execute("SELECT value_json FROM whm_settings WHERE key='ssh_tweak'").fetchone()
+            saved = json.loads(row['value_json']) if row else {'password_auth': True, 'permit_root_login': 'yes', 'ssh_port': 22}
+        if os.name != 'nt' and Path('/etc/ssh/sshd_config').is_file():
+            txt = Path('/etc/ssh/sshd_config').read_text(encoding='utf-8', errors='ignore')
+            m_pw = re.search(r'^\s*PasswordAuthentication\s+(yes|no)\b', txt, re.MULTILINE | re.IGNORECASE)
+            if m_pw:
+                saved['password_auth'] = m_pw.group(1).lower() == 'yes'
+            m_port = re.search(r'^\s*Port\s+(\d+)\b', txt, re.MULTILINE | re.IGNORECASE)
+            if m_port:
+                saved['ssh_port'] = int(m_port.group(1))
+        return {'config': saved, 'live_os': os.name != 'nt'}
+
+    class SshTweakInput(BaseModel):
+        password_auth: bool = True
+        permit_root_login: str = Field(default='yes', max_length=32)
+
+    @router.put('/api/whm/security/ssh')
+    def put_whm_ssh_config(request: Request, body: SshTweakInput):
+        if body.permit_root_login not in ('yes', 'prohibit-password', 'no'):
+            raise HTTPException(422, 'قيمة PermitRootLogin غير صالحة')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            payload = {'password_auth': body.password_auth, 'permit_root_login': body.permit_root_login, 'ssh_port': 22}
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('ssh_tweak',?,?)", (json.dumps(payload), ts))
+            _audit(connection, user['id'], 'whm.ssh.tweak', f'pw={body.password_auth}:root={body.permit_root_login}', ts)
+        os_applied = False
+        if os.name != 'nt' and get_runtime().is_live and Path('/etc/ssh/sshd_config.d').is_dir():
+            dropin = Path('/etc/ssh/sshd_config.d/99-vhm-security.conf')
+            dropin.write_text(
+                f"PasswordAuthentication {'yes' if body.password_auth else 'no'}\n"
+                f"PermitRootLogin {body.permit_root_login}\n",
+                encoding='utf-8',
+            )
+            chk = subprocess.run(['sshd', '-t'], capture_output=True, text=True, timeout=6)
+            if chk.returncode == 0:
+                subprocess.run(['systemctl', 'reload', 'sshd'], check=False, capture_output=True, timeout=6)
+                os_applied = True
+            else:
+                dropin.unlink(missing_ok=True)
+                raise HTTPException(502, f'فشل التحقق من sshd -t وتم التراجع: {chk.stderr.strip()}')
+        return {'ok': True, 'config': payload, 'os_applied': os_applied}
+
+    PASS_STRENGTH_DEFAULTS = {
+        'default': 65, 'create_account': 70, 'email_accounts': 65,
+        'ftp_accounts': 65, 'mysql_users': 70, 'subusers': 65,
+    }
+
+    @router.get('/api/whm/security/password-strength')
+    def get_whm_password_strength(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            row = connection.execute("SELECT value_json FROM whm_settings WHERE key='password_strength'").fetchone()
+            saved = json.loads(row['value_json']) if row else {}
+        return {'policies': {**PASS_STRENGTH_DEFAULTS, **saved}}
+
+    class PasswordStrengthInput(BaseModel):
+        policies: dict[str, int]
+
+    @router.put('/api/whm/security/password-strength')
+    def put_whm_password_strength(request: Request, body: PasswordStrengthInput):
+        clean = {**PASS_STRENGTH_DEFAULTS}
+        for k, v in body.policies.items():
+            if k in PASS_STRENGTH_DEFAULTS:
+                clean[k] = max(0, min(100, int(v)))
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('password_strength',?,?)", (json.dumps(clean), ts))
+            _audit(connection, user['id'], 'whm.password_strength.update', f"default={clean['default']}", ts)
+            return {'ok': True, 'policies': clean}
+
     return router
