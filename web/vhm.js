@@ -1510,26 +1510,169 @@ async function renderServiceStatus(host) {
 }
 
 async function renderTerminal(host) {
-  host.append(pageHeader("VHM Server Diagnostics Terminal", "Read-only live server diagnostics summary for VHM (:8767) and Vpanel (:8766)."));
-  const s = whmSettings || {};
-  const panel = el("div", undefined, "vhm-panel");
-  const lines = [
-    "root@" + (s.hostname || "server1.madar.local") + ":~# vhm-status --summary",
-    "------------------------------------------------------------",
-    "Product         : VHM · Madar Core " + (model.version || "0.5.0"),
-    "VHM Port        : " + (location.port || "8767") + " (Standalone Server Management)",
-    "Vpanel Port     : 8766 (Hosting Account Workspace)",
-    "Hostname        : " + (s.hostname || "server1.madar.local"),
-    "Nameservers     : " + (s.ns1 || "ns1.madar.local") + " / " + (s.ns2 || "ns2.madar.local"),
-    "Default PHP     : PHP " + (s.default_php || "8.2"),
-    "Accounts        : " + model.accounts.length + " provisioned",
-    "Users           : " + (model.users || []).length + " registered",
-    "Audit Events    : " + (model.audit || []).length + " logged",
-    "------------------------------------------------------------",
-    "All core services operational.",
-  ];
-  panel.append(el("pre", lines.join("\n"), "vhm-terminal"));
-  host.append(panel);
+  // Exact WHM Terminal header + breadcrumb + subtitle
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", ">_", "vhm-pm-title-ico vhm-term-ico"), el("h1", "Terminal"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  const cfgCrumb = el("button", "Server Configuration", "vhm-link-btn");
+  cfgCrumb.type = "button";
+  cfgCrumb.addEventListener("click", () => openView("whm_setup"));
+  crumb.append(homeCrumb, document.createTextNode(" / "), cfgCrumb, document.createTextNode(" / Terminal"));
+  const sub = el("p", 'This interface provides command line access to the server\'s "root" account.', "vhm-term-sub");
+  head.append(titleRow, crumb, sub);
+  host.append(head);
+
+  let info = { user: "root", hostname: (whmSettings && whmSettings.hostname ? whmSettings.hostname.split(".")[0] : "server1"), cwd: "", short_cwd: "~", os: "linux" };
+  try { info = await api("/api/whm/terminal/info"); } catch {}
+
+  let currentCwd = info.cwd || "";
+  let shortCwd = info.short_cwd || "~";
+  const history = [];
+  let histIdx = 0;
+  let running = false;
+
+  // Centered WHM terminal session header (e.g. "root@server1:~")
+  const termHeaderRow = el("div", undefined, "vhm-term-titlebar");
+  const termCaption = el("strong", info.user + "@" + info.hostname + ":" + shortCwd);
+  const termTools = el("div", undefined, "vhm-term-tools");
+  const clrBtn = el("button", "Clear", "vhm-btn-secondary");
+  clrBtn.type = "button";
+  const rstBtn = el("button", "Reconnect", "vhm-btn-secondary");
+  rstBtn.type = "button";
+  termTools.append(clrBtn, rstBtn);
+  termHeaderRow.append(el("span"), termCaption, termTools);
+  host.append(termHeaderRow);
+
+  // Pure black WHM interactive console
+  const screen = el("div", undefined, "vhm-term-screen");
+  const outputEl = el("div", undefined, "vhm-term-output");
+  const promptLine = el("div", undefined, "vhm-term-prompt-line");
+  const promptLabel = el("span", "", "vhm-term-prompt");
+  const input = el("input", undefined, "vhm-term-input");
+  input.type = "text";
+  input.autocomplete = "off";
+  input.autocapitalize = "off";
+  input.spellcheck = false;
+  input.setAttribute("aria-label", "Terminal command input");
+
+  function promptText() {
+    const dirName = shortCwd === "~" ? "~" : (shortCwd.split(/[\\/]/).filter(Boolean).pop() || "/");
+    return "[" + info.user + "@" + info.hostname + " " + dirName + "]# ";
+  }
+
+  function refreshPrompt() {
+    termCaption.textContent = info.user + "@" + info.hostname + ":" + shortCwd;
+    promptLabel.textContent = promptText();
+  }
+  refreshPrompt();
+
+  promptLine.append(promptLabel, input);
+  screen.append(outputEl, promptLine);
+  host.append(screen);
+
+  screen.addEventListener("click", () => {
+    if (!window.getSelection || !String(window.getSelection())) input.focus();
+  });
+
+  function appendLine(text, cls = "") {
+    if (text === undefined || text === null || text === "") return;
+    const pre = el("pre", text, "vhm-term-chunk" + (cls ? " " + cls : ""));
+    outputEl.append(pre);
+    screen.scrollTop = screen.scrollHeight;
+  }
+
+  clrBtn.addEventListener("click", () => { outputEl.replaceChildren(); input.focus(); });
+  rstBtn.addEventListener("click", () => {
+    currentCwd = info.home || info.cwd || "";
+    shortCwd = "~";
+    outputEl.replaceChildren();
+    refreshPrompt();
+    input.focus();
+  });
+
+  async function runCommand(cmd) {
+    const trimmed = cmd.trim();
+    const echo = el("div", undefined, "vhm-term-echo");
+    echo.append(el("span", promptText(), "vhm-term-prompt"), el("span", cmd, "vhm-term-cmd-echo"));
+    outputEl.append(echo);
+
+    if (!trimmed) {
+      screen.scrollTop = screen.scrollHeight;
+      return;
+    }
+    history.push(trimmed);
+    histIdx = history.length;
+
+    if (trimmed === "clear" || trimmed === "cls") {
+      outputEl.replaceChildren();
+      return;
+    }
+    if (trimmed === "exit") {
+      currentCwd = info.home || info.cwd || "";
+      shortCwd = "~";
+      refreshPrompt();
+      appendLine("Session reset to home directory (~).", "muted");
+      return;
+    }
+
+    running = true;
+    input.disabled = true;
+    const spinner = el("div", "Running…", "vhm-term-running");
+    outputEl.append(spinner);
+    screen.scrollTop = screen.scrollHeight;
+
+    try {
+      const res = await api("/api/whm/terminal/exec", { command: trimmed, cwd: currentCwd });
+      spinner.remove();
+      if (res.stdout) appendLine(res.stdout, "out");
+      if (res.stderr) appendLine(res.stderr, "err");
+      if (res.cwd) currentCwd = res.cwd;
+      if (res.short_cwd) shortCwd = res.short_cwd;
+      refreshPrompt();
+    } catch (err) {
+      spinner.remove();
+      appendLine("Error: " + (err.message || String(err)), "err");
+    } finally {
+      running = false;
+      input.disabled = false;
+      input.value = "";
+      screen.scrollTop = screen.scrollHeight;
+      input.focus();
+    }
+  }
+
+  input.addEventListener("keydown", (e) => {
+    if (running) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const val = input.value;
+      input.value = "";
+      runCommand(val);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (histIdx > 0) { histIdx -= 1; input.value = history[histIdx] || ""; }
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (histIdx < history.length - 1) { histIdx += 1; input.value = history[histIdx] || ""; }
+      else { histIdx = history.length; input.value = ""; }
+    } else if (e.ctrlKey && (e.key === "l" || e.key === "L")) {
+      e.preventDefault();
+      outputEl.replaceChildren();
+    } else if (e.ctrlKey && (e.key === "c" || e.key === "C")) {
+      e.preventDefault();
+      const echo = el("div", undefined, "vhm-term-echo");
+      echo.append(el("span", promptText(), "vhm-term-prompt"), el("span", input.value + "^C", "vhm-term-cmd-echo"));
+      outputEl.append(echo);
+      input.value = "";
+      screen.scrollTop = screen.scrollHeight;
+    }
+  });
+
+  setTimeout(() => input.focus(), 50);
 }
 
 async function renderResellers(host) {

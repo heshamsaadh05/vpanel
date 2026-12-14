@@ -1942,4 +1942,120 @@ def build_router(
             _audit(connection, user['id'], 'whm.process.kill_user', owner, clock())
             return {'ok': True, 'owner': owner}
 
+    # === WHM Root Terminal (Admin-only, CSRF-protected, Audited, Persistent CWD) ===
+
+    class TerminalExecInput(BaseModel):
+        command: str = Field(min_length=1, max_length=4000)
+        cwd: str = Field(default='', max_length=512)
+
+    def _terminal_home() -> str:
+        if os.name != 'nt':
+            return '/root' if Path('/root').is_dir() else str(Path.home())
+        return str(Path.home())
+
+    def _short_cwd(cwd: str, home: str) -> str:
+        if cwd == home:
+            return '~'
+        sep = '/' if os.name != 'nt' else '\\'
+        if cwd.startswith(home + sep):
+            return '~' + cwd[len(home):]
+        return cwd
+
+    @router.get('/api/whm/terminal/info')
+    def whm_terminal_info(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+        import socket
+        home = _terminal_home()
+        short_host = (socket.gethostname() or 'server1').split('.')[0]
+        sys_user = 'root' if os.name != 'nt' else (os.environ.get('USERNAME') or 'admin')
+        return {
+            'user': sys_user,
+            'hostname': short_host,
+            'home': home,
+            'cwd': home,
+            'short_cwd': '~',
+            'os': 'linux' if os.name != 'nt' else 'windows',
+        }
+
+    @router.post('/api/whm/terminal/exec')
+    def whm_terminal_exec(request: Request, body: TerminalExecInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            cmd_text = body.command.strip()
+            _audit(connection, user['id'], 'whm.terminal.exec', cmd_text[:180], clock())
+
+        home = _terminal_home()
+        work_dir = body.cwd.strip() if body.cwd and Path(body.cwd.strip()).is_dir() else home
+        marker = '__VHM_CWD__:'
+        max_bytes = 262144
+
+        try:
+            if os.name != 'nt':
+                wrapped = f'{cmd_text}\n__vhm_ec=$?\nprintf "\\n{marker}%s\\n" "$PWD"\nexit $__vhm_ec\n'
+                res = subprocess.run(
+                    ['/bin/bash', '-c', wrapped],
+                    cwd=work_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env={**os.environ, 'TERM': 'xterm-256color', 'HOME': home},
+                )
+            else:
+                safe_cwd = work_dir.replace("'", "''")
+                ps_cmd = (
+                    f"Set-Location -LiteralPath '{safe_cwd}'; "
+                    f"{cmd_text}; "
+                    f"$__ec = if ($LASTEXITCODE -ne $null) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}; "
+                    f"Write-Output ('{marker}' + (Get-Location).Path); "
+                    f"exit $__ec"
+                )
+                res = subprocess.run(
+                    ['powershell', '-NoProfile', '-Command', ps_cmd],
+                    cwd=work_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+        except subprocess.TimeoutExpired:
+            return {
+                'stdout': '',
+                'stderr': 'Command timed out after 30 seconds (terminated for server safety).',
+                'exit_code': 124,
+                'cwd': work_dir,
+                'short_cwd': _short_cwd(work_dir, home),
+            }
+        except OSError as exc:
+            raise HTTPException(500, f'تعذر تنفيذ الأمر: {exc}') from exc
+
+        new_cwd = work_dir
+        out_lines: list[str] = []
+        for line in (res.stdout or '').splitlines():
+            if line.startswith(marker):
+                candidate = line[len(marker):].strip()
+                if candidate and Path(candidate).is_dir():
+                    new_cwd = candidate
+            else:
+                out_lines.append(line)
+
+        stdout_clean = '\n'.join(out_lines)
+        stderr_clean = (res.stderr or '').rstrip('\n')
+        if len(stdout_clean) > max_bytes:
+            stdout_clean = stdout_clean[:max_bytes] + '\n... [output truncated at 256 KB]'
+        if len(stderr_clean) > max_bytes:
+            stderr_clean = stderr_clean[:max_bytes] + '\n... [stderr truncated]'
+
+        return {
+            'stdout': stdout_clean,
+            'stderr': stderr_clean,
+            'exit_code': int(res.returncode),
+            'cwd': new_cwd,
+            'short_cwd': _short_cwd(new_cwd, home),
+        }
+
     return router
