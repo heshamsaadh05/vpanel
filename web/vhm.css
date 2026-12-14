@@ -971,86 +971,137 @@ html, body {
   gap: 8px;
 }
 
-/* WHM Process Manager */
-.vhm-pm-stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
+/* WHM Process Manager — Exact WHM Compact Striped Layout */
+.vhm-pm-head {
+  margin-bottom: 14px;
 }
-.vhm-pm-card {
-  background: #fff;
-  border: 1px solid var(--vhm-border);
-  border-radius: 5px;
-  padding: 14px 16px;
+.vhm-pm-title-row {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 4px;
 }
-.vhm-pm-card small {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: #64748b;
-  text-transform: uppercase;
-  letter-spacing: 0.3px;
+.vhm-pm-title-row h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 500;
+  color: #1e293b;
 }
-.vhm-pm-card strong {
-  font-size: 21px;
-  color: #0f172a;
-}
-.vhm-pm-bar {
-  height: 7px;
-  border-radius: 99px;
-  background: #e2e8f0;
-  overflow: hidden;
-}
-.vhm-pm-bar-fill {
-  display: block;
-  height: 100%;
-  border-radius: 99px;
-  transition: width 0.25s ease;
-}
-.vhm-pm-bar-fill.ok { background: #16a34a; }
-.vhm-pm-bar-fill.warn { background: #f59e0b; }
-.vhm-pm-bar-fill.crit { background: #dc2626; }
-.vhm-pm-auto {
+.vhm-pm-title-ico {
+  width: 30px;
+  height: 30px;
+  border-radius: 5px;
+  background: #fff5f0;
+  color: #d95d24;
+  border: 1px solid #fde0d2;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  color: #334155;
-  cursor: pointer;
+  justify-content: center;
+  font-size: 16px;
 }
-.vhm-pm-select {
-  padding: 6px 10px;
-  border: 1px solid #cbd5e1;
-  border-radius: 4px;
-  font-size: 12.5px;
-  background: #fff;
+.vhm-pm-crumb {
+  font-size: 12px;
+  color: #64748b;
 }
-.vhm-pm-killuser-bar {
+.vhm-pm-bar-inline {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid #e2e8f0;
-  font-size: 12.5px;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
 }
-.vhm-pm-table td { vertical-align: middle; }
-.vhm-pm-cmd {
-  max-width: 340px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.vhm-pm-bar-left, .vhm-pm-bar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.vhm-pm-lbl {
+  font-size: 12.5px;
+  color: #334155;
+  font-weight: 500;
+}
+.vhm-pm-select {
+  padding: 5px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 3px;
+  font-size: 12.5px;
+  background: #fff;
+  min-width: 140px;
+}
+.vhm-pm-filter {
+  padding: 5px 9px;
+  border: 1px solid #cbd5e1;
+  border-radius: 3px;
+  font-size: 12px;
+  width: 170px;
+  background: #fff;
+}
+.vhm-pm-meta-inline {
+  font-size: 11.5px;
+  color: #64748b;
+  font-family: ui-monospace, Consolas, monospace;
+}
+.vhm-pm-table-wrap {
+  background: #fff;
+  border: 1px solid #d1d5db;
+  border-radius: 3px;
+  overflow-x: auto;
+}
+.vhm-whm-pm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  color: #1f2937;
+}
+.vhm-whm-pm-table thead th {
+  background: #e5e7eb;
+  color: #1f2937;
+  font-weight: 700;
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid #cbd5e1;
+  border-right: 1px solid #d1d5db;
   white-space: nowrap;
+  user-select: none;
+}
+.vhm-whm-pm-table thead th:last-child { border-right: 0; }
+.vhm-pm-th-sort { cursor: pointer; }
+.vhm-pm-th-sort:hover { background: #dbe1e8; }
+.vhm-whm-pm-table tbody tr:nth-child(even) { background: #f3f4f6; }
+.vhm-whm-pm-table tbody tr:hover { background: #e8f1fb; }
+.vhm-whm-pm-table tbody td {
+  padding: 4px 10px;
+  border-bottom: 1px solid #e5e7eb;
+  vertical-align: top;
+}
+.vhm-pm-pid-cell {
+  white-space: nowrap;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
+}
+.vhm-pm-inline-link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: #1d63b8;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.vhm-pm-inline-link:hover { text-decoration: underline; }
+.vhm-pm-num-cell {
+  text-align: right;
+  white-space: nowrap;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
+}
+.vhm-pm-cmd-cell {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11.5px;
-  color: #334155;
+  word-break: break-all;
+  color: #111827;
 }
-.vhm-pm-num { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
-.vhm-pm-num.high { color: #dc2626; font-weight: 700; }
-.vhm-pm-acts { display: flex; gap: 6px; white-space: nowrap; }
 .vhm-pm-trace { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
 .vhm-pm-trace-row { display: flex; flex-direction: column; gap: 2px; border-bottom: 1px solid #f1f5f9; padding-bottom: 6px; }
 .vhm-pm-trace-row code { word-break: break-all; background: #f8fafc; padding: 4px 6px; border-radius: 4px; font-size: 11.5px; }
@@ -1060,7 +1111,6 @@ html, body {
   .vhm-charts-grid { grid-template-columns: 1fr; }
   .vhm-tool-subgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .vhm-drawer-grid { grid-template-columns: 1fr; }
-  .vhm-pm-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 820px) {
   .vhm-topbar { height: auto; flex-wrap: wrap; padding-bottom: 8px; gap: 8px; }

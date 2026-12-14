@@ -1725,54 +1725,48 @@ async function renderSslHosts(host) {
 }
 
 async function renderProcessManager(host) {
-  host.append(pageHeader("Process Manager", "Monitor live server CPU usage, load averages, memory utilization, and manage running processes (Trace / Kill)."));
+  // Exact WHM Process Manager header + breadcrumb
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "⚙", "vhm-pm-title-ico"), el("h1", "Process Manager"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / System Health / Process Manager"));
+  head.append(titleRow, crumb);
+  host.append(head);
 
-  const statsHost = el("div", undefined, "vhm-pm-stats");
-  const ctrlPanel = el("div", undefined, "vhm-panel");
-  const tblPanel = el("div", undefined, "vhm-panel vhm-panel-flush");
-  const tblScroll = el("div", undefined, "vhm-table-scroll");
-  tblPanel.append(tblScroll);
-  host.append(statsHost, ctrlPanel, tblPanel);
+  // Exact WHM inline bar: Kill all processes by user + dropdown + blue button + subtle filter/refresh
+  const bar = el("div", undefined, "vhm-pm-bar-inline");
+  const leftBar = el("div", undefined, "vhm-pm-bar-left");
+  leftBar.append(el("span", "Kill all processes by user:", "vhm-pm-lbl"));
+  const userSel = el("select");
+  userSel.className = "vhm-pm-select";
+  const killUserBtn = el("button", "Kill user's processes", "vhm-btn-primary");
+  killUserBtn.type = "button";
+  leftBar.append(userSel, killUserBtn);
+
+  const rightBar = el("div", undefined, "vhm-pm-bar-right");
+  const searchIn = el("input");
+  searchIn.type = "search";
+  searchIn.placeholder = "Filter...";
+  searchIn.className = "vhm-pm-filter";
+  const refBtn = el("button", "↻ Refresh", "vhm-btn-secondary");
+  refBtn.type = "button";
+  const summaryLine = el("span", "", "vhm-pm-meta-inline");
+  rightBar.append(summaryLine, searchIn, refBtn);
+  bar.append(leftBar, rightBar);
+  host.append(bar);
+
+  const tblWrap = el("div", undefined, "vhm-pm-table-wrap");
+  host.append(tblWrap);
 
   let latestData = null;
   let searchQ = "";
-  let sortBy = "cpu";
-  let autoRefresh = false;
+  let sortCol = "pid";
+  let sortDir = 1; // 1 = asc (WHM default orders by PID ascending), -1 = desc
 
-  // Controls toolbar
-  const bar1 = el("div", undefined, "vhm-toolbar");
-  const refBtn = el("button", "↻ Refresh Processes", "vhm-btn-primary");
-  refBtn.type = "button";
-  const autoLbl = el("label", undefined, "vhm-pm-auto");
-  const autoChk = el("input");
-  autoChk.type = "checkbox";
-  autoLbl.append(autoChk, document.createTextNode(" Auto-Refresh (5s)"));
-
-  const searchIn = el("input");
-  searchIn.type = "search";
-  searchIn.placeholder = "Filter by PID, owner, or command...";
-  searchIn.className = "vhm-filter-input";
-
-  const sortSel = el("select");
-  sortSel.className = "vhm-pm-select";
-  [
-    ["cpu", "Sort by CPU (High → Low)"],
-    ["memory", "Sort by Memory (High → Low)"],
-    ["pid", "Sort by PID (Low → High)"],
-    ["owner", "Sort by Owner (A → Z)"],
-  ].forEach(([v, l]) => {
-    const o = el("option", l); o.value = v; sortSel.append(o);
-  });
-
-  bar1.append(refBtn, autoLbl, searchIn, sortSel);
-
-  // Kill all processes by user (WHM feature)
-  const bar2 = el("div", undefined, "vhm-pm-killuser-bar");
-  bar2.append(el("strong", "Kill all processes by user:", "vhm-filter-lbl"));
-  const userSel = el("select");
-  userSel.className = "vhm-pm-select";
-  const killUserBtn = el("button", "Kill User's Processes", "vhm-btn-danger");
-  killUserBtn.type = "button";
   killUserBtn.addEventListener("click", () => {
     const targetUser = userSel.value;
     if (!targetUser) return;
@@ -1782,81 +1776,52 @@ async function renderProcessManager(host) {
       await api("/api/whm/processes/kill-user", { owner: targetUser });
       notify("Sent termination signal to processes owned by " + targetUser + ".");
       await loadProcesses();
-    }, "Kill Processes");
+    }, "Kill user's processes");
   });
-  bar2.append(userSel, killUserBtn);
-  ctrlPanel.append(bar1, bar2);
-
-  function metricBar(pct) {
-    const p = Math.max(0, Math.min(100, Number(pct) || 0));
-    const cls = p >= 80 ? "crit" : p >= 50 ? "warn" : "ok";
-    const wrap = el("div", undefined, "vhm-pm-bar");
-    const fill = el("span", "", "vhm-pm-bar-fill " + cls);
-    fill.style.width = Math.max(2, p) + "%";
-    wrap.append(fill);
-    return wrap;
-  }
-
-  function renderStats(summary, procs) {
-    const topCpu = procs.slice().sort((a, b) => b.cpu - a.cpu)[0];
-    const la = (summary.load_avg || [0, 0, 0]).join(" · ");
-    statsHost.replaceChildren();
-
-    const c1 = el("div", undefined, "vhm-pm-card");
-    c1.append(
-      el("small", "CPU Utilization (" + summary.cpu_cores + " Cores)"),
-      el("strong", summary.cpu_percent + "%"),
-      metricBar(summary.cpu_percent),
-      el("span", "Load Avg: " + la, "vhm-muted")
-    );
-
-    const c2 = el("div", undefined, "vhm-pm-card");
-    c2.append(
-      el("small", "Memory Usage"),
-      el("strong", summary.mem_percent + "%"),
-      metricBar(summary.mem_percent),
-      el("span", summary.mem_used_mb + " MB / " + summary.mem_total_mb + " MB", "vhm-muted")
-    );
-
-    const c3 = el("div", undefined, "vhm-pm-card");
-    c3.append(
-      el("small", "Total Processes"),
-      el("strong", String(summary.total_processes)),
-      el("span", "Running: " + summary.running + " · Sleeping: " + summary.sleeping + (summary.zombie ? " · Zombie: " + summary.zombie : ""), "vhm-muted")
-    );
-
-    const c4 = el("div", undefined, "vhm-pm-card");
-    c4.append(
-      el("small", "Top CPU Process"),
-      el("strong", topCpu ? ("PID " + topCpu.pid + " (" + topCpu.owner + ")") : "—"),
-      el("span", topCpu ? (topCpu.command.slice(0, 48) + (topCpu.command.length > 48 ? "…" : "")) : "No data", "vhm-muted")
-    );
-
-    statsHost.append(c1, c2, c3, c4);
-  }
 
   function drawTable() {
     if (!latestData) return;
     const summary = latestData.summary || {};
-    const isWin = summary.os === "windows";
     const q = searchQ.trim().toLowerCase();
     let list = (latestData.processes || []).filter((p) => {
       if (!q) return true;
-      return (String(p.pid) + " " + p.owner + " " + p.command + " " + p.state).toLowerCase().includes(q);
+      return (String(p.pid) + " " + p.owner + " " + p.command).toLowerCase().includes(q);
     });
 
     list = list.slice().sort((a, b) => {
-      if (sortBy === "memory") return b.memory - a.memory || b.rss_mb - a.rss_mb;
-      if (sortBy === "pid") return a.pid - b.pid;
-      if (sortBy === "owner") return String(a.owner).localeCompare(String(b.owner));
-      return b.cpu - a.cpu || b.memory - a.memory;
+      let cmp = 0;
+      if (sortCol === "pid") cmp = a.pid - b.pid;
+      else if (sortCol === "owner") cmp = String(a.owner).localeCompare(String(b.owner));
+      else if (sortCol === "priority") cmp = Number(a.priority || 0) - Number(b.priority || 0);
+      else if (sortCol === "cpu") cmp = a.cpu - b.cpu;
+      else if (sortCol === "memory") cmp = a.memory - b.memory;
+      else if (sortCol === "command") cmp = String(a.command).localeCompare(String(b.command));
+      return cmp * sortDir;
     });
 
-    const table = el("table", undefined, "vhm-table vhm-pm-table");
+    const la = (summary.load_avg || [0, 0, 0]).join(" ");
+    summaryLine.textContent = "CPU: " + summary.cpu_percent + "% · Mem: " + summary.mem_percent + "% · Load: " + la + " · " + list.length + " processes";
+
+    const table = el("table", undefined, "vhm-whm-pm-table");
     const thead = el("thead");
     const hr = el("tr");
-    ["PID", "Owner", "Priority", isWin ? "CPU (s)" : "CPU %", "Memory %", "State", "Command", "Actions"].forEach((h) => {
-      hr.append(el("th", h));
+    [
+      ["pid", "Pid"],
+      ["owner", "Owner"],
+      ["priority", "Priority"],
+      ["cpu", "CPU %"],
+      ["memory", "Memory %"],
+      ["command", "Command"],
+    ].forEach(([key, label]) => {
+      const th = el("th", undefined, "vhm-pm-th-sort");
+      const arrow = sortCol === key ? (sortDir === 1 ? " ▲" : " ▼") : "";
+      th.textContent = label + arrow;
+      th.addEventListener("click", () => {
+        if (sortCol === key) sortDir *= -1;
+        else { sortCol = key; sortDir = (key === "cpu" || key === "memory") ? -1 : 1; }
+        drawTable();
+      });
+      hr.append(th);
     });
     thead.append(hr);
     table.append(thead);
@@ -1865,7 +1830,7 @@ async function renderProcessManager(host) {
     if (!list.length) {
       const tr = el("tr");
       const td = el("td", "No matching processes found.", "vhm-muted");
-      td.colSpan = 8;
+      td.colSpan = 6;
       tr.append(td);
       tbody.append(tr);
     } else {
@@ -1873,71 +1838,61 @@ async function renderProcessManager(host) {
         const tr = el("tr");
         const isProtected = p.pid <= 1 || p.pid === summary.panel_pid;
 
-        const cpuCell = el("td");
-        const cpuTxt = isWin ? (p.cpu + "s") : (p.cpu.toFixed(1) + "%");
-        cpuCell.append(el("span", cpuTxt, "vhm-pm-num" + (p.cpu >= 50 ? " high" : "")));
-
-        const memCell = el("td");
-        memCell.append(el("span", p.memory.toFixed(2) + "% (" + p.rss_mb + " MB)", "vhm-pm-num"));
-
-        const cmdCell = el("td", undefined, "vhm-pm-cmd");
-        cmdCell.title = p.command;
-        cmdCell.textContent = p.command;
-
-        const actCell = el("td", undefined, "vhm-pm-acts");
-        const traceBtn = el("button", "Trace", "vhm-btn-secondary");
-        traceBtn.type = "button";
-        traceBtn.addEventListener("click", () => {
+        // Column 1: Exact WHM Pid cell -> "1234 (Trace) (Kill)"
+        const pidTd = el("td", undefined, "vhm-pm-pid-cell");
+        pidTd.append(document.createTextNode(String(p.pid) + " "));
+        const traceLink = el("button", "(Trace)", "vhm-pm-inline-link");
+        traceLink.type = "button";
+        traceLink.addEventListener("click", () => {
           const info = el("div", undefined, "vhm-pm-trace");
           [
             ["PID / PPID", p.pid + " / " + p.ppid],
             ["Owner", p.owner],
             ["Priority", p.priority],
             ["State", p.state],
-            [isWin ? "CPU Time" : "CPU Usage", cpuTxt],
-            ["Memory", p.memory.toFixed(2) + "% (" + p.rss_mb + " MB RSS)"],
+            ["CPU %", p.cpu.toFixed(2) + "%"],
+            ["Memory %", p.memory.toFixed(2) + "% (" + p.rss_mb + " MB RSS)"],
             ["Elapsed", p.elapsed],
-            ["Full Command", p.command],
+            ["Command", p.command],
           ].forEach(([k, v]) => {
             const row = el("div", undefined, "vhm-pm-trace-row");
             row.append(el("strong", k + ":"), el("code", String(v)));
             info.append(row);
           });
-          openModal("Process Trace — PID " + p.pid, [info], async () => {}, "Close");
+          openModal("Trace Process — PID " + p.pid, [info], async () => {}, "Close");
         });
+        pidTd.append(traceLink);
 
-        const killBtn = el("button", "Kill", "vhm-btn-danger");
-        killBtn.type = "button";
-        killBtn.disabled = isProtected;
-        if (isProtected) killBtn.title = "Protected system or panel process";
-        killBtn.addEventListener("click", () => {
-          openModal("Kill Process — PID " + p.pid, [
-            el("p", "Terminate process PID " + p.pid + " (" + p.owner + ")?", "vhm-muted"),
-            el("code", p.command),
-            field("force", "Signal Mode", "select", "0", [["0", "Graceful Terminate (SIGTERM)"], ["1", "Force Kill (SIGKILL)"]]),
-          ], async (raw) => {
-            await api("/api/whm/processes/" + p.pid + "/kill", { force: raw.force === "1" });
-            notify("Process PID " + p.pid + " terminated.");
-            await loadProcesses();
-          }, "Kill Process");
-        });
+        if (!isProtected) {
+          pidTd.append(document.createTextNode(" "));
+          const killLink = el("button", "(Kill)", "vhm-pm-inline-link");
+          killLink.type = "button";
+          killLink.addEventListener("click", () => {
+            openModal("Kill Process — PID " + p.pid, [
+              el("p", "Terminate process PID " + p.pid + " owned by " + p.owner + "?", "vhm-muted"),
+              el("code", p.command),
+              field("force", "Signal", "select", "0", [["0", "SIGTERM (Normal)"], ["1", "SIGKILL (Force)"]]),
+            ], async (raw) => {
+              await api("/api/whm/processes/" + p.pid + "/kill", { force: raw.force === "1" });
+              notify("Process PID " + p.pid + " terminated.");
+              await loadProcesses();
+            }, "Kill Process");
+          });
+          pidTd.append(killLink);
+        }
 
-        actCell.append(traceBtn, killBtn);
-        tr.append(
-          el("td", String(p.pid)),
-          el("td", p.owner),
-          el("td", p.priority),
-          cpuCell,
-          memCell,
-          el("td", p.state),
-          cmdCell,
-          actCell
-        );
+        const ownerTd = el("td", p.owner);
+        const prioTd = el("td", String(p.priority), "vhm-pm-num-cell");
+        const cpuTd = el("td", Number(p.cpu || 0).toFixed(2), "vhm-pm-num-cell");
+        const memTd = el("td", Number(p.memory || 0).toFixed(2), "vhm-pm-num-cell");
+        const cmdTd = el("td", p.command, "vhm-pm-cmd-cell");
+
+        tr.append(pidTd, ownerTd, prioTd, cpuTd, memTd, cmdTd);
         tbody.append(tr);
       });
     }
     table.append(tbody);
-    tblScroll.replaceChildren(table);
+    tblWrap.replaceChildren(table);
   }
 
   async function loadProcesses() {
@@ -1945,7 +1900,7 @@ async function renderProcessManager(host) {
     const users = (latestData.users || []).filter((u) => u.toLowerCase() !== "root");
     userSel.replaceChildren();
     if (!users.length) {
-      const o = el("option", "— No non-root users —"); o.value = ""; userSel.append(o);
+      const o = el("option", "—"); o.value = ""; userSel.append(o);
       killUserBtn.disabled = true;
     } else {
       killUserBtn.disabled = false;
@@ -1953,29 +1908,11 @@ async function renderProcessManager(host) {
         const o = el("option", u); o.value = u; userSel.append(o);
       });
     }
-    renderStats(latestData.summary || {}, latestData.processes || []);
     drawTable();
   }
 
   refBtn.addEventListener("click", () => action(loadProcesses));
   searchIn.addEventListener("input", () => { searchQ = searchIn.value; drawTable(); });
-  sortSel.addEventListener("change", () => { sortBy = sortSel.value; drawTable(); });
-  autoChk.addEventListener("change", () => {
-    autoRefresh = autoChk.checked;
-    clearInterval(procRefreshTimer);
-    procRefreshTimer = null;
-    if (autoRefresh) {
-      procRefreshTimer = setInterval(() => {
-        if (currentView !== "process_manager") {
-          clearInterval(procRefreshTimer);
-          procRefreshTimer = null;
-          return;
-        }
-        loadProcesses().catch(() => {});
-      }, 5000);
-    }
-  });
-
   await loadProcesses();
 }
 
