@@ -4,7 +4,8 @@ const $ = (s) => document.querySelector(s);
 const VPANEL_ORIGIN = (location.protocol || "http:") + "//" + (location.hostname || "127.0.0.1") + ":8766";
 
 const VHM_VALID_VIEWS = new Set([
-  "home", "list_accounts", "create_account", "packages", "whm_setup", "tweak_settings", "ip_functions",
+  "home", "list_accounts", "create_account", "packages", "whm_setup", "tweak_settings",
+  "change_hostname", "resolver_config", "ip_functions",
   "dns_cluster", "dns_zones", "service_status", "process_manager", "mail_queue",
   "email_deliverability", "mail_reports", "mail_troubleshooter",
   "terminal", "resellers", "security_center",
@@ -37,7 +38,7 @@ const VHM_CATEGORIES = [
     tools: [
       ["Basic WebHost Manager Setup", "Contact email, nameservers, default PHP", "whm_setup"],
       ["Tweak Settings", "Compression, Domains, Mail, Notifications, PHP, Security, SQL, and System", "tweak_settings"],
-      ["Change Hostname", "Update server FQDN hostname", "whm_setup"],
+      ["Change Hostname", "Update server FQDN hostname", "change_hostname"],
       ["Terminal", "Server diagnostics and live status console", "terminal"],
     ],
   },
@@ -51,8 +52,8 @@ const VHM_CATEGORIES = [
   {
     name: "Networking Setup", icon: "🌐",
     tools: [
-      ["Change Hostname", "Configure primary server hostname", "whm_setup"],
-      ["IP Functions", "Manage server shared and dedicated IPs", "ip_functions"],
+      ["Change Hostname", "Change your server's FQDN hostname", "change_hostname"],
+      ["Resolver Configuration", "Configure DNS resolvers (/etc/resolv.conf)", "resolver_config"],
     ],
   },
   {
@@ -3369,6 +3370,184 @@ async function renderTweakSettings(host) {
   host.append(form);
 }
 
+async function renderChangeHostname(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "🌐", "vhm-pm-title-ico"), el("h1", "Change Hostname"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Networking Setup / Change Hostname"));
+  head.append(titleRow, crumb);
+  host.append(head);
+
+  const data = await api("/api/whm/networking/hostname");
+  const curHost = data.hostname || (whmSettings && whmSettings.hostname) || "server1.madar.local";
+
+  const grid = el("div", undefined, "vhm-net-grid");
+  const left = el("div", undefined, "vhm-net-col");
+  const right = el("div", undefined, "vhm-net-col");
+
+  // 1. Instructions card
+  const instCard = el("div", undefined, "vhm-net-card");
+  instCard.append(
+    el("div", "Instructions", "vhm-net-head gray"),
+    el("div",
+      'It is important to choose a hostname that you will not be using for any account. Do not choose a potential service subdomain as a hostname (for example, vpanel.example.com or vhm.example.com). You should choose something that will be socially acceptable, as it will appear in all mail headers. Choose a hostname that is 60 characters or fewer. Your hostname must be a FQDN. All valid hostnames should have 2 dots in them. Hostnames should never begin with "www". Hostnames should also not begin with a digit, nor end with a hyphen ("-"). Only use lowercase, Latin-script letters in hostnames.',
+      "vhm-net-body"
+    )
+  );
+
+  // 2. Current Hostname card (soft blue header like WHM)
+  const curCard = el("div", undefined, "vhm-net-card");
+  const curValEl = el("div", curHost, "vhm-net-body vhm-net-mono");
+  curCard.append(el("div", "Current Hostname", "vhm-net-head sky"), curValEl);
+
+  // 3. Change Hostname card (solid WHM blue header)
+  const chgCard = el("div", undefined, "vhm-net-card");
+  chgCard.append(el("div", "Change Hostname", "vhm-net-head blue"));
+  const chgBody = el("form", undefined, "vhm-net-body vhm-net-form");
+  const lbl = el("label", "New Hostname:");
+  const inp = el("input");
+  inp.type = "text"; inp.required = true; inp.maxLength = 60; inp.value = curHost; inp.className = "vhm-bs-input";
+  inp.style.maxWidth = "320px";
+  const btn = el("button", "Change", "vhm-btn-primary");
+  btn.type = "submit";
+  btn.style.width = "fit-content";
+  chgBody.append(lbl, inp, btn);
+  chgCard.append(chgBody);
+
+  chgBody.addEventListener("submit", (e) => {
+    e.preventDefault();
+    action(async () => {
+      const res = await api("/api/whm/networking/hostname", { hostname: inp.value.trim() }, "PUT");
+      curValEl.textContent = res.hostname;
+      if (whmSettings) whmSettings.hostname = res.hostname;
+      const metaHost = $("#vhm-meta-host");
+      if (metaHost) metaHost.textContent = res.hostname;
+      notify("Hostname changed to " + res.hostname + (res.os_applied ? " (applied to Linux OS)." : "."));
+    });
+  });
+
+  left.append(instCard, curCard, chgCard);
+
+  // Right: Sample Hostnames card
+  const sampCard = el("div", undefined, "vhm-net-card");
+  sampCard.append(el("div", "Sample Hostnames", "vhm-net-head gray"));
+  const ul = el("ul", undefined, "vhm-net-samples");
+  ["server1.mywebhosting.com", "node01.cloudhosting.net", "vps1.yourcompany.com"].forEach((s) => ul.append(el("li", s)));
+  const sampBody = el("div", undefined, "vhm-net-body");
+  sampBody.append(ul);
+  sampCard.append(sampBody);
+  right.append(sampCard);
+
+  grid.append(left, right);
+  host.append(grid);
+}
+
+async function renderResolverConfig(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "🔧", "vhm-pm-title-ico"), el("h1", "Resolver Configuration"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Networking Setup / Resolver Configuration"));
+  head.append(titleRow, crumb);
+  host.append(head);
+
+  const stageHost = el("div");
+  host.append(stageHost);
+
+  function renderIntro() {
+    const wrap = el("div", undefined, "vhm-res-intro");
+    wrap.append(el("p", "This wizard will guide you through setting up your resolver configuration (/etc/resolv.conf)."));
+    const proceedBtn = el("button", "Proceed", "vhm-btn-primary");
+    proceedBtn.type = "button";
+    proceedBtn.addEventListener("click", () => action(renderStep2));
+    wrap.append(proceedBtn);
+    stageHost.replaceChildren(wrap);
+  }
+
+  async function renderStep2() {
+    const data = await api("/api/whm/networking/resolvers");
+    const list = data.resolvers || ["1.1.1.1", "8.8.8.8", ""];
+
+    const panel = el("div", undefined, "vhm-panel");
+    panel.append(
+      el("h3", "Step 2: Configure DNS Resolvers (/etc/resolv.conf)"),
+      el("p", "Enter up to three IPv4 or IPv6 resolver IP addresses. The primary resolver is required.", "vhm-muted")
+    );
+
+    const presets = el("div", undefined, "vhm-toolbar");
+    [
+      ["Cloudflare (1.1.1.1 / 1.0.0.1)", "1.1.1.1", "1.0.0.1", ""],
+      ["Google DNS (8.8.8.8 / 8.8.4.4)", "8.8.8.8", "8.8.4.4", ""],
+      ["Quad9 (9.9.9.9 / 149.112.112.112)", "9.9.9.9", "149.112.112.112", ""],
+    ].forEach(([lbl, p1, p2, p3]) => {
+      const b = el("button", lbl, "vhm-btn-secondary");
+      b.type = "button";
+      b.addEventListener("click", () => { in1.value = p1; in2.value = p2; in3.value = p3; });
+      presets.append(b);
+    });
+
+    const form = el("form");
+    const g = el("div", undefined, "vhm-form-grid");
+    const f1 = field("primary", "Primary Resolver (Required)", "text", list[0] || "1.1.1.1");
+    const in1 = f1.querySelector("input"); in1.required = true;
+    const f2 = field("secondary", "Secondary Resolver", "text", list[1] || "8.8.8.8");
+    const in2 = f2.querySelector("input");
+    const f3 = field("tertiary", "Tertiary Resolver (Optional)", "text", list[2] || "");
+    const in3 = f3.querySelector("input");
+    g.append(f1, f2, f3);
+
+    const actionsBar = el("div", undefined, "vhm-toolbar");
+    const contBtn = el("button", "Continue", "vhm-btn-primary"); contBtn.type = "submit";
+    const backBtn = el("button", "← Back", "vhm-btn-secondary"); backBtn.type = "button";
+    backBtn.addEventListener("click", renderIntro);
+    actionsBar.append(contBtn, backBtn);
+
+    form.append(presets, g, actionsBar);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      action(async () => {
+        const res = await api("/api/whm/networking/resolvers", {
+          primary: in1.value.trim(),
+          secondary: in2.value.trim(),
+          tertiary: in3.value.trim(),
+        }, "PUT");
+        notify("Resolver configuration updated.");
+        renderStep3(res);
+      });
+    });
+
+    const curPre = el("pre", data.resolv_conf || "", "vhm-terminal");
+    curPre.style.marginTop = "14px";
+    panel.append(form, el("h4", "Current /etc/resolv.conf"), curPre);
+    stageHost.replaceChildren(panel);
+  }
+
+  function renderStep3(res) {
+    const box = el("div", undefined, "vhm-summary-ok");
+    box.append(
+      el("h3", "Resolver Configuration Complete!"),
+      el("p", "Resolvers saved: " + (res.resolvers || []).join(", ") + (res.os_applied ? " (written to /etc/resolv.conf)." : " (saved to VHM configuration).")),
+      el("p", "Live DNS Resolution Test (google.com): " + (res.dns_test_ok ? "✓ Resolved successfully" : "⚠ Could not resolve externally"))
+    );
+    const pre = el("pre", res.resolv_conf || "", "vhm-terminal");
+    const retBtn = el("button", "← Return to Resolver Configuration", "vhm-btn-secondary");
+    retBtn.type = "button";
+    retBtn.style.marginTop = "12px";
+    retBtn.addEventListener("click", renderIntro);
+    box.append(pre, retBtn);
+    stageHost.replaceChildren(box);
+  }
+
+  renderIntro();
+}
+
 async function renderMain() {
   clearInterval(procRefreshTimer);
   procRefreshTimer = null;
@@ -3380,6 +3559,8 @@ async function renderMain() {
   else if (currentView === "packages") await renderPackages(host);
   else if (currentView === "whm_setup") await renderWhmSetup(host);
   else if (currentView === "tweak_settings") await renderTweakSettings(host);
+  else if (currentView === "change_hostname") await renderChangeHostname(host);
+  else if (currentView === "resolver_config") await renderResolverConfig(host);
   else if (currentView === "ip_functions") await renderIpFunctions(host);
   else if (currentView === "dns_cluster") await renderDnsCluster(host);
   else if (currentView === "dns_zones") await renderDnsZones(host);

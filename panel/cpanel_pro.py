@@ -2790,4 +2790,120 @@ def build_router(
                 pass
         return {'ok': True, 'settings': current, 'changed': updated_keys}
 
+    # === WHM Networking Setup: Change Hostname & Resolver Configuration (/etc/resolv.conf) ===
+
+    @router.get('/api/whm/networking/hostname')
+    def get_whm_hostname(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            row = connection.execute("SELECT value_json FROM whm_settings WHERE key='hostname'").fetchone()
+            saved = json.loads(row['value_json']) if row else ''
+        import socket
+        live_host = socket.getfqdn() if os.name != 'nt' else ''
+        current = saved or live_host or 'server1.madar.local'
+        return {'hostname': current, 'live_os': os.name != 'nt'}
+
+    class ChangeHostnameInput(BaseModel):
+        hostname: str = Field(min_length=4, max_length=60)
+
+    @router.put('/api/whm/networking/hostname')
+    def put_whm_hostname(request: Request, body: ChangeHostnameInput):
+        h = body.hostname.strip().lower().rstrip('.')
+        parts = h.split('.')
+        if len(parts) < 3:
+            raise HTTPException(422, 'يجب أن يكون اسم المضيف FQDN صالحاً يحتوي على نقطتين على الأقل (مثال: server1.domain.com)')
+        if h.startswith('www.') or h[0].isdigit() or h.endswith('-'):
+            raise HTTPException(422, 'لا يمكن أن يبدأ اسم المضيف بـ www أو برقم ولا أن ينتهي بشرطة (-)')
+        if parts[0] in ('vpanel', 'vhm', 'cpanel', 'whm', 'webmail', 'webdisk', 'cpcalendars', 'cpcontacts'):
+            raise HTTPException(422, 'لا يمكن استخدام اسم خدمة محجوز كبادئة لاسم المضيف')
+        if not re.fullmatch(r'[a-z][a-z0-9-]*(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+', h):
+            raise HTTPException(422, 'استخدم أحرفاً لاتينية صغيرة وأرقاماً وشرطات فقط')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('hostname',?,?)", (json.dumps(h), ts))
+            _audit(connection, user['id'], 'whm.hostname.change', h, ts)
+        os_applied = False
+        if os.name != 'nt' and get_runtime().is_live:
+            try:
+                res = subprocess.run(['hostnamectl', 'set-hostname', h], capture_output=True, text=True, timeout=8)
+                os_applied = res.returncode == 0
+            except OSError:
+                os_applied = False
+        return {'ok': True, 'hostname': h, 'os_applied': os_applied}
+
+    def _read_resolv_conf() -> tuple[list[str], str]:
+        if os.name != 'nt' and Path('/etc/resolv.conf').is_file():
+            raw = Path('/etc/resolv.conf').read_text(encoding='utf-8', errors='ignore')
+            servers = [
+                line.split()[1].strip()
+                for line in raw.splitlines()
+                if line.strip().startswith('nameserver ') and len(line.split()) >= 2
+            ]
+            return servers[:3], raw
+        return [], ''
+
+    @router.get('/api/whm/networking/resolvers')
+    def get_whm_resolvers(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            row = connection.execute("SELECT value_json FROM whm_settings WHERE key='resolvers'").fetchone()
+            saved = json.loads(row['value_json']) if row else None
+        live_list, raw_file = _read_resolv_conf()
+        resolvers = live_list if live_list else (saved if isinstance(saved, list) and saved else ['1.1.1.1', '8.8.8.8', ''])
+        while len(resolvers) < 3:
+            resolvers.append('')
+        preview = raw_file or ('\n'.join(f'nameserver {r}' for r in resolvers if r) + '\n')
+        return {'resolvers': resolvers[:3], 'resolv_conf': preview, 'live_os': os.name != 'nt'}
+
+    class ResolversInput(BaseModel):
+        primary: str = Field(min_length=3, max_length=64)
+        secondary: str = Field(default='', max_length=64)
+        tertiary: str = Field(default='', max_length=64)
+
+    @router.put('/api/whm/networking/resolvers')
+    def put_whm_resolvers(request: Request, body: ResolversInput):
+        cleaned: list[str] = []
+        for idx, val in enumerate([body.primary, body.secondary, body.tertiary]):
+            v = val.strip()
+            if not v:
+                if idx == 0:
+                    raise HTTPException(422, 'خادم DNS الأساسي (Primary Resolver) مطلوب')
+                continue
+            try:
+                cleaned.append(str(ipaddress.ip_address(v)))
+            except ValueError as exc:
+                raise HTTPException(422, f'عنوان IP غير صالح للمحلل: {v}') from exc
+        content = '# Generated by VHM Resolver Configuration\n' + '\n'.join(f'nameserver {ip}' for ip in cleaned) + '\n'
+        os_applied = False
+        if os.name != 'nt' and get_runtime().is_live:
+            try:
+                Path('/etc/resolv.conf').write_text(content, encoding='utf-8')
+                os_applied = True
+            except OSError as exc:
+                raise HTTPException(500, f'تعذر كتابة /etc/resolv.conf: {exc}') from exc
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            ts = clock()
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('resolvers',?,?)", (json.dumps(cleaned), ts))
+            _audit(connection, user['id'], 'whm.resolvers.update', ','.join(cleaned), ts)
+        dns_ok = False
+        try:
+            import socket
+            socket.gethostbyname('google.com')
+            dns_ok = True
+        except OSError:
+            dns_ok = False
+        return {'ok': True, 'resolvers': cleaned, 'resolv_conf': content, 'os_applied': os_applied, 'dns_test_ok': dns_ok}
+
     return router
