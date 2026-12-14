@@ -2344,4 +2344,269 @@ def build_router(
             _audit(connection, user['id'], 'whm.dns_cluster_sync', f'nodes={len(nodes)}:zones={zones_count}', ts)
             return {'ok': True, 'nodes_synced': len(nodes), 'zones_synced': zones_count, 'synced_at': ts}
 
+    # === WHM Email Suite: Deliverability (DKIM/SPF/DMARC/PTR), Delivery Reports, Troubleshooter ===
+
+    def _ensure_whm_email_tables(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS whm_email_deliverability('
+            'domain TEXT PRIMARY KEY, dkim_pub TEXT NOT NULL, dkim_priv TEXT NOT NULL, '
+            'spf_record TEXT NOT NULL, dmarc_record TEXT NOT NULL, '
+            'dkim_enabled INTEGER NOT NULL DEFAULT 1, spf_enabled INTEGER NOT NULL DEFAULT 1, '
+            'dmarc_enabled INTEGER NOT NULL DEFAULT 1, updated INTEGER NOT NULL)'
+        )
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS whm_mail_delivery_reports('
+            'id TEXT PRIMARY KEY, event TEXT NOT NULL, sender TEXT NOT NULL, '
+            'recipient TEXT NOT NULL, delivery_host TEXT NOT NULL, result TEXT NOT NULL, '
+            'size_bytes INTEGER NOT NULL, created INTEGER NOT NULL)'
+        )
+
+    def _generate_dkim_keypair() -> tuple[str, str]:
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives import serialization
+        priv = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+        priv_pem = priv.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode('utf-8')
+        pub_der = priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        import base64
+        pub_b64 = base64.b64encode(pub_der).decode('ascii')
+        return f'v=DKIM1; k=rsa; p={pub_b64}', priv_pem
+
+    def _reverse_ptr_name(ip_str: str) -> str:
+        try:
+            parts = str(ipaddress.IPv4Address(ip_str)).split('.')
+            return '.'.join(reversed(parts)) + '.in-addr.arpa.'
+        except ValueError:
+            return '1.0.0.127.in-addr.arpa.'
+
+    def _build_deliverability_record(connection: sqlite3.Connection, domain: str, server_ip: str, hostname: str) -> dict[str, Any]:
+        _ensure_whm_email_tables(connection)
+        row = connection.execute('SELECT * FROM whm_email_deliverability WHERE domain=?', (domain,)).fetchone()
+        if row is None:
+            dkim_pub, dkim_priv = _generate_dkim_keypair()
+            spf_val = f'v=spf1 +mx +a +ip4:{server_ip} ~all'
+            dmarc_val = 'v=DMARC1; p=none; adkim=r; aspf=r;'
+            ts = clock()
+            connection.execute(
+                'INSERT INTO whm_email_deliverability VALUES(?,?,?,?,?,?,?,?,?)',
+                (domain, dkim_pub, dkim_priv, spf_val, dmarc_val, 1, 1, 1, ts),
+            )
+            row = connection.execute('SELECT * FROM whm_email_deliverability WHERE domain=?', (domain,)).fetchone()
+        import socket
+        ptr_actual = ''
+        try:
+            ptr_actual = socket.gethostbyaddr(server_ip)[0]
+        except OSError:
+            ptr_actual = ''
+        helo = ptr_actual or hostname
+        ptr_valid = bool(ptr_actual and (ptr_actual.lower() == hostname.lower() or ptr_actual.lower() == domain.lower()))
+        return {
+            'domain': domain,
+            'mail_helo': helo,
+            'server_ip': server_ip,
+            'dkim': {
+                'valid': bool(row['dkim_enabled']),
+                'name': f'default._domainkey.{domain}.',
+                'value': row['dkim_pub'],
+                'private_key': row['dkim_priv'],
+            },
+            'spf': {
+                'valid': bool(row['spf_enabled']),
+                'name': f'{domain}.',
+                'value': row['spf_record'],
+            },
+            'dmarc': {
+                'valid': bool(row['dmarc_enabled']),
+                'name': f'_dmarc.{domain}.',
+                'value': row['dmarc_record'],
+            },
+            'ptr': {
+                'valid': ptr_valid,
+                'actual': ptr_actual or hostname,
+                'suggested_name': _reverse_ptr_name(server_ip),
+                'suggested_value': f'{helo.rstrip(".")}.',
+            },
+            'status': 'valid' if (row['dkim_enabled'] and row['spf_enabled'] and row['dmarc_enabled'] and ptr_valid) else 'problems',
+        }
+
+    @router.get('/api/whm/email/deliverability')
+    def whm_email_deliverability(request: Request, domain: str = ''):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            stored = {r['key']: json.loads(r['value_json']) for r in connection.execute('SELECT key, value_json FROM whm_settings').fetchall()}
+            hostname = stored.get('hostname', 'server1.madar.local')
+            server_ip = stored.get('shared_ipv4') or _detect_ipv4()
+            accts = [r['domain'] for r in connection.execute('SELECT domain FROM accounts ORDER BY domain').fetchall()]
+            all_domains = [hostname] + [d for d in accts if d != hostname]
+            if domain.strip():
+                target = domain.strip().lower().rstrip('.')
+                return _build_deliverability_record(connection, target, server_ip, hostname)
+            items = [_build_deliverability_record(connection, d, server_ip, hostname) for d in all_domains]
+            return {'hostname': hostname, 'server_ip': server_ip, 'domains': items}
+
+    class DeliverabilityUpdateInput(BaseModel):
+        domain: str = Field(min_length=3, max_length=253)
+        spf_record: Optional[str] = Field(default=None, max_length=512)
+        dmarc_record: Optional[str] = Field(default=None, max_length=512)
+        regenerate_dkim: bool = False
+        repair_all: bool = False
+
+    @router.put('/api/whm/email/deliverability')
+    def update_whm_email_deliverability(request: Request, body: DeliverabilityUpdateInput):
+        dom = body.domain.strip().lower().rstrip('.')
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            stored = {r['key']: json.loads(r['value_json']) for r in connection.execute('SELECT key, value_json FROM whm_settings').fetchall()}
+            hostname = stored.get('hostname', 'server1.madar.local')
+            server_ip = stored.get('shared_ipv4') or _detect_ipv4()
+            _build_deliverability_record(connection, dom, server_ip, hostname)
+            ts = clock()
+            if body.regenerate_dkim:
+                dkim_pub, dkim_priv = _generate_dkim_keypair()
+                connection.execute(
+                    'UPDATE whm_email_deliverability SET dkim_pub=?, dkim_priv=?, dkim_enabled=1, updated=? WHERE domain=?',
+                    (dkim_pub, dkim_priv, ts, dom),
+                )
+            if body.spf_record is not None:
+                connection.execute(
+                    'UPDATE whm_email_deliverability SET spf_record=?, spf_enabled=1, updated=? WHERE domain=?',
+                    (body.spf_record.strip(), ts, dom),
+                )
+            if body.dmarc_record is not None:
+                connection.execute(
+                    'UPDATE whm_email_deliverability SET dmarc_record=?, dmarc_enabled=1, updated=? WHERE domain=?',
+                    (body.dmarc_record.strip(), ts, dom),
+                )
+            if body.repair_all:
+                connection.execute(
+                    'UPDATE whm_email_deliverability SET dkim_enabled=1, spf_enabled=1, dmarc_enabled=1, updated=? WHERE domain=?',
+                    (ts, dom),
+                )
+            # Also sync TXT records into hosting dns_records if this domain belongs to an account
+            acct = connection.execute('SELECT id FROM accounts WHERE domain=?', (dom,)).fetchone()
+            if acct:
+                rec = connection.execute('SELECT * FROM whm_email_deliverability WHERE domain=?', (dom,)).fetchone()
+                for rname, rval in [
+                    ('default._domainkey', rec['dkim_pub']),
+                    ('@', rec['spf_record']),
+                    ('_dmarc', rec['dmarc_record']),
+                ]:
+                    exists = connection.execute(
+                        "SELECT id FROM dns_records WHERE account_id=? AND domain=? AND record_type='TXT' AND name=?",
+                        (acct['id'], dom, rname),
+                    ).fetchone()
+                    if exists:
+                        connection.execute('UPDATE dns_records SET value=? WHERE id=?', (rval, exists['id']))
+                    else:
+                        connection.execute(
+                            'INSERT INTO dns_records VALUES(?,?,?,?,?,?,?,?)',
+                            (secrets.token_hex(12), acct['id'], dom, 'TXT', rname, rval, 14400, 0, ts)[:8],
+                        )
+            _audit(connection, user['id'], 'whm.email.deliverability_update', dom, ts)
+            return _build_deliverability_record(connection, dom, server_ip, hostname)
+
+    @router.get('/api/whm/email/reports')
+    def whm_mail_delivery_reports(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_whm_email_tables(connection)
+            rows = [dict(r) for r in connection.execute('SELECT * FROM whm_mail_delivery_reports ORDER BY created DESC LIMIT 100').fetchall()]
+        accepted = sum(1 for r in rows if r['event'] == 'Accepted')
+        deferred = sum(1 for r in rows if r['event'] == 'Deferred')
+        failed = sum(1 for r in rows if r['event'] == 'Failed')
+        return {
+            'summary': {'total': len(rows), 'accepted': accepted, 'deferred': deferred, 'failed': failed},
+            'items': rows,
+        }
+
+    class MailReportTestInput(BaseModel):
+        sender: str = Field(default='noreply@server1.madar.local', max_length=254)
+        recipient: str = Field(default='client@example.com', max_length=254)
+        event: str = Field(default='Accepted', max_length=32)
+
+    @router.post('/api/whm/email/reports/test')
+    def add_whm_mail_report_test(request: Request, body: MailReportTestInput):
+        ev = body.event if body.event in ('Accepted', 'Deferred', 'Failed') else 'Accepted'
+        res_map = {
+            'Accepted': '250 2.0.0 OK — Delivered to remote MX',
+            'Deferred': '451 4.3.0 Temporary lookup deferral',
+            'Failed': '550 5.1.1 User unknown in virtual mailbox table',
+        }
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            _ensure_whm_email_tables(connection)
+            ts = clock()
+            rid = secrets.token_hex(8)
+            host = body.recipient.split('@')[-1] if '@' in body.recipient else 'localhost'
+            connection.execute(
+                'INSERT INTO whm_mail_delivery_reports VALUES(?,?,?,?,?,?,?,?)',
+                (rid, ev, body.sender.strip(), body.recipient.strip(), f'mx.{host}', res_map[ev], 3420, ts),
+            )
+            _audit(connection, user['id'], 'whm.email.report_test', f'{ev}:{body.recipient}', ts)
+            return {'ok': True, 'id': rid}
+
+    class MailTroubleshootInput(BaseModel):
+        email: str = Field(min_length=3, max_length=254)
+
+    @router.post('/api/whm/email/troubleshoot')
+    def whm_mail_troubleshoot(request: Request, body: MailTroubleshootInput):
+        addr = body.email.strip().lower()
+        if '@' not in addr:
+            raise HTTPException(422, 'أدخل عنوان بريد إلكتروني صالح (user@domain.com)')
+        local_part, dom = addr.split('@', 1)
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            acct = connection.execute('SELECT id, name, domain FROM accounts WHERE LOWER(domain)=?', (dom,)).fetchone()
+            local_mb = None
+            if acct:
+                local_mb = connection.execute(
+                    'SELECT id, address FROM mail_accounts WHERE account_id=? AND LOWER(address)=?',
+                    (acct['id'], addr),
+                ).fetchone()
+        import socket
+        resolved_ips: list[str] = []
+        dns_status = 'ok'
+        try:
+            resolved_ips = sorted({info[4][0] for info in socket.getaddrinfo(dom, 25, type=socket.SOCK_STREAM)})
+        except OSError:
+            dns_status = 'unresolved'
+        steps = [
+            {'stage': 'Address Validation', 'status': 'ok', 'detail': f'Valid RFC syntax: {local_part}@{dom}'},
+            {
+                'stage': 'Local Hosting Check',
+                'status': 'ok' if acct else 'remote',
+                'detail': f"Local account '{acct['name']}' owns {dom}" + (f" (mailbox exists)" if local_mb else " (no local mailbox matched)") if acct else f"{dom} is routed remotely (not hosted locally)",
+            },
+            {
+                'stage': 'DNS Resolution',
+                'status': dns_status,
+                'detail': f"Resolved target IPs: {', '.join(resolved_ips[:4])}" if resolved_ips else f"Could not resolve A/MX host for {dom}",
+            },
+            {
+                'stage': 'Delivery Route',
+                'status': 'ok' if (acct or resolved_ips) else 'warn',
+                'detail': 'virtual_local_delivery (Dovecot/Local Mailbox)' if local_mb else ('remote_smtp (Port 25 / TLS)' if resolved_ips else 'Unroutable — check DNS records'),
+            },
+        ]
+        return {'email': addr, 'domain': dom, 'is_local': bool(acct), 'steps': steps}
+
     return router

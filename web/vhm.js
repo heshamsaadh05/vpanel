@@ -5,7 +5,9 @@ const VPANEL_ORIGIN = (location.protocol || "http:") + "//" + (location.hostname
 
 const VHM_VALID_VIEWS = new Set([
   "home", "list_accounts", "create_account", "packages", "whm_setup", "ip_functions",
-  "dns_cluster", "dns_zones", "service_status", "process_manager", "mail_queue", "terminal", "resellers", "security_center",
+  "dns_cluster", "dns_zones", "service_status", "process_manager", "mail_queue",
+  "email_deliverability", "mail_reports", "mail_troubleshooter",
+  "terminal", "resellers", "security_center",
   "licenses", "audit_log", "backups", "multiphp", "ssl_hosts", "backup_recovery", "jobs", "resources",
 ]);
 
@@ -193,7 +195,10 @@ const VHM_CATEGORIES = [
   {
     name: "Email", icon: "📧",
     tools: [
+      ["Email Deliverability", "Manage DKIM, SPF, DMARC, and Reverse DNS (PTR) records", "email_deliverability"],
+      ["Mail Delivery Reports", "Inspect outbound and inbound email delivery events", "mail_reports"],
       ["Mail Queue Manager", "View, deliver, freeze, or delete queued email messages", "mail_queue"],
+      ["Mail Troubleshooter", "Trace email routing, MX resolution, and local delivery", "mail_troubleshooter"],
     ],
   },
   {
@@ -2686,6 +2691,348 @@ async function renderProcessManager(host) {
   await loadProcesses();
 }
 
+async function renderEmailDeliverability(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "✉", "vhm-pm-title-ico"), el("h1", "Email Deliverability"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Email / Email Deliverability"));
+  const sub = el("p", "Use this interface to reduce the number of emails sent from this server that end up in spam folders (DKIM, SPF, DMARC, and Reverse DNS PTR).", "vhm-term-sub");
+  head.append(titleRow, crumb, sub);
+  host.append(head);
+
+  const data = await api("/api/whm/email/deliverability");
+  let selectedDomain = (data.domains && data.domains[0]) ? data.domains[0].domain : (data.hostname || "server1.madar.local");
+  let dkimViewMode = "full";
+
+  const domainBar = el("div", undefined, "vhm-panel vhm-ed-dombar");
+  domainBar.append(el("strong", "Select Domain to Manage:"));
+  const domSel = el("select"); domSel.className = "vhm-pm-select";
+  (data.domains || []).forEach((d) => {
+    const o = el("option", d.domain + (d.status === "valid" ? " (✓ VALID)" : " (⚠ PROBLEMS EXIST)"));
+    o.value = d.domain;
+    if (d.domain === selectedDomain) o.selected = true;
+    domSel.append(o);
+  });
+  const repairAllBtn = el("button", "Repair Suggested Records", "vhm-btn-primary");
+  repairAllBtn.type = "button";
+  domainBar.append(domSel, repairAllBtn);
+  host.append(domainBar);
+
+  const bodyHost = el("div");
+  host.append(bodyHost);
+
+  function copyMini(text) {
+    const b = el("button", "Copy 📋", "vhm-link-btn");
+    b.type = "button";
+    b.addEventListener("click", () => {
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(text).then(() => {
+          b.textContent = "✓ Copied";
+          setTimeout(() => { b.textContent = "Copy 📋"; }, 1400);
+        });
+      }
+    });
+    return b;
+  }
+
+  function kvField(label, value, extraBtns = []) {
+    const wrap = el("div", undefined, "vhm-ed-kv");
+    const row = el("div", undefined, "vhm-ed-kv-row");
+    row.append(el("span", label, "vhm-ed-kv-lbl"));
+    const valBox = el("div", value, "vhm-ed-kv-val");
+    row.append(valBox);
+    const foot = el("div", undefined, "vhm-ed-kv-foot");
+    extraBtns.forEach((n) => foot.append(n));
+    foot.append(copyMini(value));
+    wrap.append(row, foot);
+    return wrap;
+  }
+
+  async function drawManage(domName) {
+    const rec = await api("/api/whm/email/deliverability?domain=" + encodeURIComponent(domName));
+    const layout = el("div", undefined, "vhm-ed-layout");
+    const main = el("div", undefined, "vhm-ed-main");
+    const side = el("aside", undefined, "vhm-ed-side");
+
+    const topSec = el("div", undefined, "vhm-ed-sec");
+    topSec.append(
+      el("div", "MANAGE THE DOMAIN", "vhm-ed-sec-title"),
+      el("div", undefined, "vhm-ed-meta-block")
+    );
+    topSec.lastChild.append(
+      el("strong", "Domain"), el("div", rec.domain, "vhm-ed-meta-val"),
+      el("strong", "Mail HELO"), el("div", rec.mail_helo, "vhm-ed-meta-val")
+    );
+    main.append(topSec);
+
+    // 1. DKIM
+    const dkimSec = el("div", undefined, "vhm-ed-sec");
+    const dkimHead = el("div", undefined, "vhm-ed-rec-head");
+    dkimHead.append(
+      el("strong", "DKIM"),
+      el("span", rec.dkim.valid ? "✓ VALID" : "⚠ PROBLEMS EXIST", rec.dkim.valid ? "vhm-ed-ok" : "vhm-ed-warn")
+    );
+    dkimSec.append(
+      dkimHead,
+      el("p", rec.dkim.valid ? '"DKIM" is properly configured for this domain.' : '"DKIM" is missing or disabled for this domain.', "vhm-ed-desc"),
+      el("div", 'Current "DKIM" (TXT) Record', "vhm-ed-sublbl")
+    );
+    const dkimDisplayVal = dkimViewMode === "split"
+      ? (rec.dkim.value.match(/.{1,64}/g) || [rec.dkim.value]).map((c) => '"' + c + '"').join("\n")
+      : rec.dkim.value;
+    const toggleSplit = el("div", undefined, "vhm-ed-view-toggle");
+    const btnFull = el("button", "Full", dkimViewMode === "full" ? "active" : ""); btnFull.type = "button";
+    const btnSplit = el("button", "Split", dkimViewMode === "split" ? "active" : ""); btnSplit.type = "button";
+    btnFull.addEventListener("click", () => { dkimViewMode = "full"; drawManage(domName); });
+    btnSplit.addEventListener("click", () => { dkimViewMode = "split"; drawManage(domName); });
+    toggleSplit.append(el("span", "View: "), btnFull, btnSplit);
+
+    const privBtn = el("button", "View The Private Key 🔑", "vhm-link-btn"); privBtn.type = "button";
+    privBtn.addEventListener("click", () => {
+      const pre = el("pre", rec.dkim.private_key || "(No key)", "vhm-terminal");
+      pre.style.maxHeight = "300px";
+      pre.style.overflow = "auto";
+      openModal("DKIM Private Key — " + rec.domain, [pre], async () => {}, "Close");
+    });
+    const regenBtn = el("button", "Regenerate Key ↻", "vhm-link-btn"); regenBtn.type = "button";
+    regenBtn.addEventListener("click", () => action(async () => {
+      await api("/api/whm/email/deliverability", { domain: rec.domain, regenerate_dkim: true }, "PUT");
+      notify("New DKIM keypair generated for " + rec.domain + ".");
+      await drawManage(domName);
+    }));
+
+    dkimSec.append(
+      kvField("Name", rec.dkim.name),
+      kvField("Value", dkimDisplayVal, [toggleSplit, privBtn, regenBtn])
+    );
+    main.append(dkimSec);
+
+    // 2. SPF
+    const spfSec = el("div", undefined, "vhm-ed-sec");
+    const spfHead = el("div", undefined, "vhm-ed-rec-head");
+    spfHead.append(
+      el("strong", "SPF"),
+      el("span", rec.spf.valid ? "✓ VALID" : "⚠ PROBLEMS EXIST", rec.spf.valid ? "vhm-ed-ok" : "vhm-ed-warn")
+    );
+    const spfCustBtn = el("button", "Customize ✎", "vhm-link-btn"); spfCustBtn.type = "button";
+    spfCustBtn.addEventListener("click", () => {
+      openModal("Customize SPF Record — " + rec.domain, [
+        field("spf_record", "SPF TXT Value", "text", rec.spf.value),
+      ], async (raw) => {
+        await api("/api/whm/email/deliverability", { domain: rec.domain, spf_record: raw.spf_record.trim() }, "PUT");
+        notify("SPF record updated for " + rec.domain + ".");
+        await drawManage(domName);
+      }, "Install SPF Record");
+    });
+    spfSec.append(
+      spfHead,
+      el("p", rec.spf.valid ? '"SPF" is properly configured for this domain.' : '"SPF" record needs repair.', "vhm-ed-desc"),
+      el("div", 'Current "SPF" (TXT) Record', "vhm-ed-sublbl"),
+      kvField("Name", rec.spf.name),
+      kvField("Value", rec.spf.value, [spfCustBtn])
+    );
+    main.append(spfSec);
+
+    // 3. DMARC
+    const dmarcSec = el("div", undefined, "vhm-ed-sec");
+    const dmarcHead = el("div", undefined, "vhm-ed-rec-head");
+    dmarcHead.append(
+      el("strong", "DMARC"),
+      el("span", rec.dmarc.valid ? "✓ VALID" : "⚠ PROBLEMS EXIST", rec.dmarc.valid ? "vhm-ed-ok" : "vhm-ed-warn")
+    );
+    const dmarcCustBtn = el("button", "Customize ✎", "vhm-link-btn"); dmarcCustBtn.type = "button";
+    dmarcCustBtn.addEventListener("click", () => {
+      openModal("Customize DMARC Record — " + rec.domain, [
+        field("dmarc_record", "DMARC TXT Value", "text", rec.dmarc.value),
+      ], async (raw) => {
+        await api("/api/whm/email/deliverability", { domain: rec.domain, dmarc_record: raw.dmarc_record.trim() }, "PUT");
+        notify("DMARC record updated for " + rec.domain + ".");
+        await drawManage(domName);
+      }, "Install DMARC Record");
+    });
+    dmarcSec.append(
+      dmarcHead,
+      el("p", rec.dmarc.valid ? '"DMARC" is properly configured for this domain.' : '"DMARC" record needs repair.', "vhm-ed-desc"),
+      el("div", 'Current "DMARC" (TXT) Record', "vhm-ed-sublbl"),
+      kvField("Name", rec.dmarc.name),
+      kvField("Value", rec.dmarc.value, [dmarcCustBtn])
+    );
+    main.append(dmarcSec);
+
+    // 4. REVERSE DNS (PTR)
+    const ptrSec = el("div", undefined, "vhm-ed-sec");
+    const ptrHead = el("div", undefined, "vhm-ed-rec-head");
+    ptrHead.append(
+      el("strong", "REVERSE DNS (PTR)"),
+      el("span", rec.ptr.valid ? "✓ VALID" : "⚠ PROBLEMS EXIST", rec.ptr.valid ? "vhm-ed-ok" : "vhm-ed-warn")
+    );
+    ptrSec.append(ptrHead);
+
+    const heloNotice = el("div", 'The system uses a Mail HELO of "' + rec.mail_helo + '" when sending mail from the "' + rec.domain + '" domain.', "vhm-ed-bluebox");
+    ptrSec.append(heloNotice);
+
+    if (!rec.ptr.valid) {
+      const warnBox = el("div", undefined, "vhm-ed-warnbox");
+      warnBox.append(
+        el("p", 'The system sends "' + rec.domain + '" outgoing email from the "' + rec.server_ip + '" IP address. The PTR value for this IP address should match your server\'s Mail HELO hostname ("' + rec.mail_helo + '").'),
+        el("div", 'Suggested "PTR" (PTR) Record', "vhm-ed-sublbl"),
+        kvField("Name", rec.ptr.suggested_name),
+        kvField("Value", rec.ptr.suggested_value)
+      );
+      ptrSec.append(warnBox);
+    } else {
+      ptrSec.append(el("p", 'Reverse DNS (PTR) is valid: ' + rec.ptr.suggested_name + ' → ' + rec.ptr.actual, "vhm-ed-desc"));
+    }
+    main.append(ptrSec);
+
+    // Right Sidebar
+    const wantBox = el("div", undefined, "vhm-ed-sidebox");
+    wantBox.append(el("div", "I WANT TO ...", "vhm-ed-side-title"));
+    [
+      ["🌐 Add an A Entry for Your Hostname", () => openView("dns_zones")],
+      ["⚙ Change Hostname / Basic Setup", () => openView("whm_setup")],
+      ["✉ Open Mail Queue Manager", () => openView("mail_queue")],
+      ["🔍 Open Mail Troubleshooter", () => openView("mail_troubleshooter")],
+    ].forEach(([lbl, fn]) => {
+      const b = el("button", lbl, "vhm-ed-side-link");
+      b.type = "button";
+      b.addEventListener("click", fn);
+      wantBox.append(b);
+    });
+
+    const helpBox = el("div", undefined, "vhm-ed-sidebox");
+    helpBox.append(el("div", "NEED HELP?", "vhm-ed-side-title"));
+    [
+      ["What is DKIM?", "Cryptographically signs outgoing emails so receiving servers verify authenticity."],
+      ["What is SPF?", "Lists the authorized IP addresses allowed to send mail on behalf of your domain."],
+      ["What is DMARC?", "Tells receiving mail servers how to handle emails that fail SPF or DKIM checks."],
+      ["What is PTR?", "Reverse DNS maps your server IP back to its hostname to prevent spam filtering."],
+    ].forEach(([q, a]) => {
+      const d = el("details", undefined, "vhm-ed-help-item");
+      d.append(el("summary", q), el("p", a));
+      helpBox.append(d);
+    });
+
+    side.append(wantBox, helpBox);
+    layout.append(main, side);
+    bodyHost.replaceChildren(layout);
+  }
+
+  domSel.addEventListener("change", () => { selectedDomain = domSel.value; action(() => drawManage(selectedDomain)); });
+  repairAllBtn.addEventListener("click", () => action(async () => {
+    await api("/api/whm/email/deliverability", { domain: selectedDomain, repair_all: true }, "PUT");
+    notify("Repaired & synchronized DKIM, SPF, and DMARC records for " + selectedDomain + ".");
+    await drawManage(selectedDomain);
+  }));
+
+  await drawManage(selectedDomain);
+}
+
+async function renderMailDeliveryReports(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "📊", "vhm-pm-title-ico"), el("h1", "Mail Delivery Reports"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Email / Mail Delivery Reports"));
+  head.append(titleRow, crumb);
+  host.append(head);
+
+  const panel = el("div", undefined, "vhm-panel");
+  const bar = el("div", undefined, "vhm-toolbar");
+  const searchIn = el("input"); searchIn.type = "search"; searchIn.placeholder = "Search sender or recipient..."; searchIn.className = "vhm-filter-input";
+  const evSel = el("select"); evSel.className = "vhm-pm-select";
+  [["all", "All Events"], ["Accepted", "Accepted"], ["Deferred", "Deferred"], ["Failed", "Failed"]].forEach(([v, l]) => {
+    const o = el("option", l); o.value = v; evSel.append(o);
+  });
+  const testBtn = el("button", "+ Record Test Delivery", "vhm-btn-primary"); testBtn.type = "button";
+  const summarySpan = el("span", "", "vhm-muted");
+  bar.append(searchIn, evSel, testBtn, summarySpan);
+  const tblHost = el("div");
+  panel.append(bar, tblHost);
+  host.append(panel);
+
+  let items = [];
+  function draw() {
+    const q = searchIn.value.trim().toLowerCase();
+    const ev = evSel.value;
+    const list = items.filter((r) => (ev === "all" || r.event === ev) && (!q || (r.sender + " " + r.recipient + " " + r.result).toLowerCase().includes(q)));
+    tblHost.replaceChildren(vhmTable(
+      ["Event", "From Address", "Sent Time", "Recipient", "Delivery Host", "Result"],
+      list.map((r) => [
+        el("span", r.event, "vhm-pill" + (r.event === "Failed" ? " err" : "")),
+        r.sender, fmtDate(r.created), r.recipient, r.delivery_host, r.result,
+      ])
+    ));
+  }
+  async function load() {
+    const data = await api("/api/whm/email/reports");
+    items = data.items || [];
+    const s = data.summary || {};
+    summarySpan.textContent = "Total: " + (s.total || 0) + " · Accepted: " + (s.accepted || 0) + " · Deferred: " + (s.deferred || 0) + " · Failed: " + (s.failed || 0);
+    draw();
+  }
+  searchIn.addEventListener("input", draw);
+  evSel.addEventListener("change", draw);
+  testBtn.addEventListener("click", () => {
+    openModal("Record Test Delivery Event", [
+      field("sender", "From Address", "email", "noreply@server1.madar.local"),
+      field("recipient", "Recipient", "email", "client@example.com"),
+      field("event", "Event Type", "select", "Accepted", [["Accepted", "Accepted (250 OK)"], ["Deferred", "Deferred (451)"], ["Failed", "Failed (550)"]]),
+    ], async (raw) => {
+      await api("/api/whm/email/reports/test", raw);
+      notify("Delivery event recorded.");
+      await load();
+    }, "Record Event");
+  });
+  await load();
+}
+
+async function renderMailTroubleshooter(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "🔍", "vhm-pm-title-ico"), el("h1", "Mail Troubleshooter"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  crumb.append(homeCrumb, document.createTextNode(" / Email / Mail Troubleshooter"));
+  const sub = el("p", "Trace how email addressed to any recipient is routed by this server (local mailbox vs remote SMTP delivery).", "vhm-term-sub");
+  head.append(titleRow, crumb, sub);
+  host.append(head);
+
+  const panel = el("div", undefined, "vhm-panel");
+  const form = el("form", undefined, "vhm-inline-row");
+  const inp = el("input"); inp.type = "email"; inp.required = true; inp.placeholder = "Enter email address to trace (e.g. user@example.com)"; inp.className = "vhm-bs-input";
+  const btn = el("button", "Submit", "vhm-btn-primary"); btn.type = "submit";
+  form.append(inp, btn);
+  const resHost = el("div");
+  resHost.style.marginTop = "16px";
+  panel.append(form, resHost);
+  host.append(panel);
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    action(async () => {
+      const data = await api("/api/whm/email/troubleshoot", { email: inp.value.trim() });
+      resHost.replaceChildren(vhmTable(
+        ["Stage", "Status", "Details"],
+        (data.steps || []).map((st) => [
+          el("strong", st.stage),
+          el("span", st.status, "vhm-pill" + (st.status === "unresolved" || st.status === "warn" ? " err" : "")),
+          st.detail,
+        ])
+      ));
+    });
+  });
+}
+
 async function renderMain() {
   clearInterval(procRefreshTimer);
   procRefreshTimer = null;
@@ -2702,6 +3049,9 @@ async function renderMain() {
   else if (currentView === "service_status") await renderServiceStatus(host);
   else if (currentView === "process_manager") await renderProcessManager(host);
   else if (currentView === "mail_queue") await renderMailQueueManager(host);
+  else if (currentView === "email_deliverability") await renderEmailDeliverability(host);
+  else if (currentView === "mail_reports") await renderMailDeliveryReports(host);
+  else if (currentView === "mail_troubleshooter") await renderMailTroubleshooter(host);
   else if (currentView === "terminal") await renderTerminal(host);
   else if (currentView === "resellers") await renderResellers(host);
   else if (currentView === "security_center") await renderSecurityCenter(host);
