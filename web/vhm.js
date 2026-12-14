@@ -4,7 +4,7 @@ const $ = (s) => document.querySelector(s);
 const VPANEL_ORIGIN = (location.protocol || "http:") + "//" + (location.hostname || "127.0.0.1") + ":8766";
 
 const VHM_VALID_VIEWS = new Set([
-  "home", "list_accounts", "create_account", "packages", "whm_setup", "ip_functions",
+  "home", "list_accounts", "create_account", "packages", "whm_setup", "tweak_settings", "ip_functions",
   "dns_cluster", "dns_zones", "service_status", "process_manager", "mail_queue",
   "email_deliverability", "mail_reports", "mail_troubleshooter",
   "terminal", "resellers", "security_center",
@@ -36,7 +36,7 @@ const VHM_CATEGORIES = [
     name: "Server Configuration", icon: "⚙",
     tools: [
       ["Basic WebHost Manager Setup", "Contact email, nameservers, default PHP", "whm_setup"],
-      ["Tweak Settings", "Upload limits, session TTL, backup retention", "whm_setup"],
+      ["Tweak Settings", "Compression, Domains, Mail, Notifications, PHP, Security, SQL, and System", "tweak_settings"],
       ["Change Hostname", "Update server FQDN hostname", "whm_setup"],
       ["Terminal", "Server diagnostics and live status console", "terminal"],
     ],
@@ -3033,6 +3033,225 @@ async function renderMailTroubleshooter(host) {
   });
 }
 
+async function renderTweakSettings(host) {
+  const head = el("div", undefined, "vhm-pm-head");
+  const titleRow = el("div", undefined, "vhm-pm-title-row");
+  titleRow.append(el("span", "⚙", "vhm-pm-title-ico"), el("h1", "Tweak Settings"));
+  const crumb = el("div", undefined, "vhm-pm-crumb");
+  const homeCrumb = el("button", "Home", "vhm-link-btn");
+  homeCrumb.type = "button";
+  homeCrumb.addEventListener("click", () => openView("home"));
+  const cfgCrumb = el("button", "Server Configuration", "vhm-link-btn");
+  cfgCrumb.type = "button";
+  cfgCrumb.addEventListener("click", () => openView("whm_setup"));
+  crumb.append(homeCrumb, document.createTextNode(" / "), cfgCrumb, document.createTextNode(" / Tweak Settings"));
+  const sub = el("p", "Configure global server behavior across Compression, Domains, Mail, Notifications, PHP, Security, SQL, and System.", "vhm-term-sub");
+  head.append(titleRow, crumb, sub);
+  host.append(head);
+
+  const data = await api("/api/whm/tweak-settings");
+  const cur = { ...(data.settings || {}) };
+  const defs = data.defaults || {};
+
+  const TWEAK_SCHEMA = [
+    {
+      key: "compression", label: "Compression",
+      items: [
+        { k: "gzip_level", type: "number", min: 1, max: 9, title: "Gzip compression level (1–9)", desc: "Controls Nginx gzip compression level for text, CSS, JS, and JSON responses.", def: "6" },
+        { k: "enable_http2", type: "bool", title: "Enable HTTP/2 on SSL virtual hosts", desc: "Serve HTTPS websites using HTTP/2 multiplexing for faster page loads.", def: "On" },
+        { k: "compress_static_assets", type: "bool", title: "Compress static web assets", desc: "Automatically compress HTML, CSS, JavaScript, and SVG responses.", def: "On" },
+      ],
+    },
+    {
+      key: "domains", label: "Domains",
+      items: [
+        { k: "allow_unregistered_domains", type: "bool", title: "Allow unregistered domains", desc: "Allow creation of addon/parked domains that are not yet registered in public DNS.", def: "Off" },
+        { k: "allow_remote_domains", type: "bool", title: "Allow Remote Domains", desc: "Allow creation of domains pointing to external nameservers not hosted on this server.", def: "Off" },
+        { k: "allow_reseller_subdomains", type: "bool", title: "Allow Resellers to create subdomains of server hostname", desc: "Permit reseller accounts to provision subdomains under shared domains.", def: "On" },
+        { k: "default_dns_ttl", type: "number", min: 60, max: 86400, title: "Default DNS zone TTL (seconds)", desc: "Time-to-live assigned to newly created DNS zone records.", def: "14400" },
+      ],
+    },
+    {
+      key: "mail", label: "Mail",
+      items: [
+        { k: "max_hourly_emails", type: "number", min: 10, max: 50000, title: "Max hourly emails per domain", desc: "Maximum number of outbound emails each domain can send per hour to prevent spam abuse.", def: "200" },
+        { k: "default_catchall_action", type: "select", opts: [["fail", "Fail (reject unrouted mail)"], ["blackhole", "Discard (:blackhole:)"], ["system", "Forward to account owner"]], title: "Initial default/catch-all forwarder destination", desc: "Default behavior for unrouted email addresses on newly created accounts.", def: "fail" },
+        { k: "enable_boxtrapper", type: "bool", title: "Enable BoxTrapper spam trap", desc: "Allow Vpanel users to enable challenge-response verification for incoming mail.", def: "On" },
+        { k: "prevent_nobody_mail", type: "bool", title: 'Prevent "nobody" from sending mail', desc: "Block unauthenticated PHP scripts running as the web user from sending outbound email.", def: "On" },
+        { k: "track_email_origin", type: "bool", title: "Track email origin via X-Source headers", desc: "Insert X-Source / X-PHP-Script headers to identify which account or script sent an email.", def: "On" },
+      ],
+    },
+    {
+      key: "notifications", label: "Notifications",
+      items: [
+        { k: "disk_warn_percent", type: "number", min: 50, max: 99, title: "Account disk usage warning threshold (%)", desc: "Send a warning notification when an account exceeds this percentage of its disk quota.", def: "80%" },
+        { k: "disk_critical_percent", type: "number", min: 60, max: 100, title: "Account disk usage critical threshold (%)", desc: "Send a critical alert when an account reaches this percentage of its disk quota.", def: "95%" },
+        { k: "notify_on_suspend", type: "bool", title: "Notify administrator when an account is suspended", desc: "Log and alert the server contact email whenever an account is suspended or unsuspended.", def: "On" },
+        { k: "notify_on_failed_login", type: "bool", title: "Notify administrator on repeated failed logins", desc: "Trigger security alert when brute-force login lockouts occur on VHM or Vpanel.", def: "On" },
+      ],
+    },
+    {
+      key: "php", label: "PHP",
+      items: [
+        { k: "default_php", type: "select", opts: [["8.1", "PHP 8.1"], ["8.2", "PHP 8.2"], ["8.3", "PHP 8.3"], ["8.4", "PHP 8.4"]], title: "Default PHP version for new accounts", desc: "Default PHP-FPM runtime assigned to newly provisioned hosting accounts.", def: "8.3" },
+        { k: "php_max_upload_mb", type: "number", min: 2, max: 2048, title: "PHP max upload size (MB)", desc: "Sets upload_max_filesize in PHP-FPM live on Linux servers.", def: "100 MB" },
+        { k: "php_max_post_mb", type: "number", min: 2, max: 2048, title: "PHP max POST size (MB)", desc: "Sets post_max_size in PHP-FPM (should be >= max upload size).", def: "105 MB" },
+        { k: "php_max_execution_time", type: "number", min: 15, max: 3600, title: "PHP max execution time (seconds)", desc: "Maximum script execution duration before PHP-FPM terminates the request.", def: "120s" },
+        { k: "php_memory_limit_mb", type: "number", min: 64, max: 8192, title: "PHP memory limit (MB)", desc: "Default memory_limit allocated to PHP-FPM worker processes.", def: "256 MB" },
+      ],
+    },
+    {
+      key: "security", label: "Security",
+      items: [
+        { k: "cookie_ip_validation", type: "select", opts: [["strict", "strict (exact IP match)"], ["loose", "loose (same /24 subnet)"], ["disabled", "disabled"]], title: "Cookie IP validation", desc: "Validates that session cookies originate from the same IP range as the login request.", def: "loose" },
+        { k: "require_ssl", type: "bool", title: "Always redirect VHM/Vpanel to HTTPS", desc: "Require TLS encryption for all administrative and hosting panel connections.", def: "Off" },
+        { k: "session_ttl_hours", type: "number", min: 1, max: 168, title: "Session lifetime TTL (hours)", desc: "Number of hours an idle VHM/Vpanel session remains valid before requiring re-login.", def: "8 hours" },
+        { k: "max_login_attempts", type: "number", min: 3, max: 50, title: "Brute-force lockout threshold (attempts)", desc: "Failed login attempts before temporarily locking the client IP address.", def: "8" },
+        { k: "enforce_admin_2fa", type: "bool", title: "Require Two-Factor Authentication (2FA) for VHM admins", desc: "Mandate TOTP authenticator verification for all administrator logins.", def: "Off" },
+        { k: "hide_php_header", type: "bool", title: "Hide PHP X-Powered-By response header", desc: "Sets expose_php = Off in PHP-FPM to prevent version fingerprinting.", def: "On" },
+      ],
+    },
+    {
+      key: "sql", label: "SQL",
+      items: [
+        { k: "allow_remote_sql", type: "bool", title: "Allow remote MariaDB/MySQL connections", desc: "Permit authorized customer database users to connect remotely on port 3306.", def: "Off" },
+        { k: "sql_slow_query_sec", type: "number", min: 1, max: 120, title: "MariaDB slow query log threshold (seconds)", desc: "Log SQL queries that take longer than this duration for performance tuning.", def: "5s" },
+        { k: "sql_innodb_file_per_table", type: "bool", title: "Enable InnoDB file-per-table storage", desc: "Store each InnoDB table in its own .ibd tablespace file for easier disk reclamation.", def: "On" },
+      ],
+    },
+    {
+      key: "system", label: "System",
+      items: [
+        { k: "backup_retention_days", type: "number", min: 1, max: 365, title: "Backup archive retention (days)", desc: "Number of days to retain verified SHA-256 account backup archives.", def: "7 days" },
+        { k: "max_concurrent_jobs", type: "number", min: 1, max: 32, title: "Max concurrent background queue jobs", desc: "Maximum number of asynchronous provisioning and backup jobs processed simultaneously.", def: "4" },
+        { k: "live_telemetry_enabled", type: "bool", title: "Enable live Linux telemetry polling", desc: "Collect real-time CPU load, memory, disk, and service status metrics.", def: "On" },
+        { k: "log_rotate_mb", type: "number", min: 10, max: 4096, title: "Log rotation size threshold (MB)", desc: "Rotate Nginx and control-plane logs once they exceed this size.", def: "300 MB" },
+      ],
+    },
+  ];
+
+  let activeTab = "all";
+  const form = el("form");
+
+  const tabBar = el("div", undefined, "vhm-bs-tabbar");
+  const tabsLeft = el("div", undefined, "vhm-bs-tabs");
+  tabsLeft.style.flexWrap = "wrap";
+  const tabBtns = {};
+  [["all", "All"], ...TWEAK_SCHEMA.map((s) => [s.key, s.label])].forEach(([key, lbl]) => {
+    const b = el("button", lbl, "vhm-bs-tab" + (activeTab === key ? " active" : ""));
+    b.type = "button";
+    b.addEventListener("click", () => {
+      activeTab = key;
+      Object.entries(tabBtns).forEach(([k, btn]) => btn.classList.toggle("active", k === key));
+      applyFilter();
+    });
+    tabBtns[key] = b;
+    tabsLeft.append(b);
+  });
+
+  const findWrap = el("div", undefined, "vhm-bs-find");
+  findWrap.append(el("span", "Find", "vhm-muted"));
+  const findIn = el("input");
+  findIn.type = "search";
+  findIn.placeholder = "Search tweak settings...";
+  findWrap.append(findIn);
+  tabBar.append(tabsLeft, findWrap);
+  form.append(tabBar);
+
+  const box = el("div", undefined, "vhm-bs-box");
+  const rowsMeta = [];
+
+  TWEAK_SCHEMA.forEach((sec) => {
+    const hdr = el("div", sec.label, "vhm-bs-sechead");
+    box.append(hdr);
+    rowsMeta.push({ isHeader: true, sec: sec.key, el: hdr });
+
+    sec.items.forEach((item) => {
+      const row = el("div", undefined, "vhm-bs-row");
+      const left = el("div", undefined, "vhm-bs-desc");
+      left.append(el("strong", item.title), el("p", item.desc));
+      const right = el("div", undefined, "vhm-bs-ctrl");
+
+      if (item.type === "bool") {
+        const g = el("div", undefined, "vhm-inline-row");
+        [[true, "On"], [false, "Off"]].forEach(([val, lbl]) => {
+          const lb = el("label", undefined, "vhm-bs-radio-row");
+          const r = el("input");
+          r.type = "radio"; r.name = item.k; r.value = val ? "1" : "0";
+          r.checked = Boolean(cur[item.k]) === val;
+          r.addEventListener("change", () => { cur[item.k] = val; });
+          lb.append(r, document.createTextNode(" " + lbl));
+          g.append(lb);
+        });
+        right.append(g);
+      } else if (item.type === "select") {
+        const sel = el("select"); sel.name = item.k; sel.className = "vhm-pm-select";
+        item.opts.forEach(([v, l]) => {
+          const o = el("option", l); o.value = v; if (String(cur[item.k]) === String(v)) o.selected = true; sel.append(o);
+        });
+        sel.addEventListener("change", () => { cur[item.k] = sel.value; });
+        right.append(sel);
+      } else {
+        const inp = el("input");
+        inp.type = "number"; inp.name = item.k; inp.className = "vhm-bs-input";
+        if (item.min !== undefined) inp.min = String(item.min);
+        if (item.max !== undefined) inp.max = String(item.max);
+        inp.value = String(cur[item.k] ?? "");
+        inp.addEventListener("input", () => { cur[item.k] = Number(inp.value); });
+        right.append(inp);
+      }
+      right.append(el("div", "Default: " + item.def, "vhm-bs-req"));
+      row.append(left, right);
+      box.append(row);
+      rowsMeta.push({
+        isHeader: false,
+        sec: sec.key,
+        search: (sec.label + " " + item.title + " " + item.desc + " " + item.k).toLowerCase(),
+        el: row,
+      });
+    });
+  });
+
+  form.append(box);
+
+  const footBar = el("div", undefined, "vhm-toolbar");
+  const saveBtn = el("button", "Save", "vhm-btn-primary"); saveBtn.type = "submit";
+  const resetBtn = el("button", "Reset to Defaults", "vhm-btn-secondary"); resetBtn.type = "button";
+  resetBtn.addEventListener("click", () => action(async () => {
+    await api("/api/whm/tweak-settings", { settings: defs }, "PUT");
+    notify("Tweak Settings reset to system defaults.");
+    await renderMain();
+  }));
+  footBar.append(saveBtn, resetBtn);
+  form.append(footBar);
+
+  function applyFilter() {
+    const q = findIn.value.trim().toLowerCase();
+    const visibleSec = new Set();
+    rowsMeta.forEach((m) => {
+      if (m.isHeader) return;
+      const show = (activeTab === "all" || activeTab === m.sec) && (!q || m.search.includes(q));
+      m.el.style.display = show ? "" : "none";
+      if (show) visibleSec.add(m.sec);
+    });
+    rowsMeta.forEach((m) => {
+      if (m.isHeader) m.el.style.display = visibleSec.has(m.sec) ? "" : "none";
+    });
+  }
+  findIn.addEventListener("input", applyFilter);
+  applyFilter();
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    action(async () => {
+      const res = await api("/api/whm/tweak-settings", { settings: cur }, "PUT");
+      notify("Tweak Settings saved (" + (res.changed ? res.changed.length : 0) + " setting(s) updated).");
+    });
+  });
+
+  host.append(form);
+}
+
 async function renderMain() {
   clearInterval(procRefreshTimer);
   procRefreshTimer = null;
@@ -3043,6 +3262,7 @@ async function renderMain() {
   else if (currentView === "create_account") await renderCreateAccount(host);
   else if (currentView === "packages") await renderPackages(host);
   else if (currentView === "whm_setup") await renderWhmSetup(host);
+  else if (currentView === "tweak_settings") await renderTweakSettings(host);
   else if (currentView === "ip_functions") await renderIpFunctions(host);
   else if (currentView === "dns_cluster") await renderDnsCluster(host);
   else if (currentView === "dns_zones") await renderDnsZones(host);

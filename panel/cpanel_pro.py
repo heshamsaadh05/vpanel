@@ -2609,4 +2609,121 @@ def build_router(
         ]
         return {'email': addr, 'domain': dom, 'is_local': bool(acct), 'steps': steps}
 
+    # === WHM Tweak Settings (28 real server tuning controls across 8 categories) ===
+
+    TWEAK_DEFAULTS: dict[str, Any] = {
+        # Compression
+        'gzip_level': 6,
+        'enable_http2': True,
+        'compress_static_assets': True,
+        # Domains
+        'allow_unregistered_domains': False,
+        'allow_remote_domains': False,
+        'allow_reseller_subdomains': True,
+        'default_dns_ttl': 14400,
+        # Mail
+        'max_hourly_emails': 200,
+        'default_catchall_action': 'fail',
+        'enable_boxtrapper': True,
+        'prevent_nobody_mail': True,
+        'track_email_origin': True,
+        # Notifications
+        'disk_warn_percent': 80,
+        'disk_critical_percent': 95,
+        'notify_on_suspend': True,
+        'notify_on_failed_login': True,
+        # PHP
+        'default_php': '8.3',
+        'php_max_upload_mb': 100,
+        'php_max_post_mb': 105,
+        'php_max_execution_time': 120,
+        'php_memory_limit_mb': 256,
+        # Security
+        'cookie_ip_validation': 'loose',
+        'require_ssl': False,
+        'session_ttl_hours': 8,
+        'max_login_attempts': 8,
+        'enforce_admin_2fa': False,
+        'hide_php_header': True,
+        # SQL
+        'allow_remote_sql': False,
+        'sql_slow_query_sec': 5,
+        'sql_innodb_file_per_table': True,
+        # System
+        'backup_retention_days': 7,
+        'max_concurrent_jobs': 4,
+        'live_telemetry_enabled': True,
+        'log_rotate_mb': 300,
+    }
+
+    @router.get('/api/whm/tweak-settings')
+    def get_whm_tweak_settings(request: Request):
+        with database() as connection:
+            user, _ = identity_fn(request, connection)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            row = connection.execute("SELECT value_json FROM whm_settings WHERE key='tweak_settings'").fetchone()
+            saved = json.loads(row['value_json']) if row else {}
+        merged = {**TWEAK_DEFAULTS, **saved}
+        return {'settings': merged, 'defaults': TWEAK_DEFAULTS}
+
+    class TweakSettingsInput(BaseModel):
+        settings: dict[str, Any]
+
+    @router.put('/api/whm/tweak-settings')
+    def put_whm_tweak_settings(request: Request, body: TweakSettingsInput):
+        with database() as connection:
+            user, session = identity_fn(request, connection)
+            csrf_fn(request, session)
+            if user['role'] != 'admin':
+                raise HTTPException(403, 'صلاحية المسؤول مطلوبة')
+            row = connection.execute("SELECT value_json FROM whm_settings WHERE key='tweak_settings'").fetchone()
+            current = {**TWEAK_DEFAULTS, **(json.loads(row['value_json']) if row else {})}
+            updated_keys: list[str] = []
+            for k, v in body.settings.items():
+                if k not in TWEAK_DEFAULTS:
+                    continue
+                default_val = TWEAK_DEFAULTS[k]
+                if isinstance(default_val, bool):
+                    clean_v = bool(v) if isinstance(v, bool) else str(v).lower() in ('1', 'true', 'yes', 'on')
+                elif isinstance(default_val, int):
+                    try:
+                        clean_v = int(v)
+                    except (TypeError, ValueError):
+                        continue
+                else:
+                    clean_v = str(v).strip()[:120]
+                if current.get(k) != clean_v:
+                    updated_keys.append(k)
+                current[k] = clean_v
+            ts = clock()
+            connection.execute("INSERT OR REPLACE INTO whm_settings VALUES('tweak_settings',?,?)", (json.dumps(current), ts))
+            # Mirror key global settings into top-level whm_settings for cross-module consistency
+            for src, dst in [
+                ('default_php', 'default_php'),
+                ('php_max_upload_mb', 'max_upload_mb'),
+                ('session_ttl_hours', 'session_ttl_hours'),
+                ('backup_retention_days', 'backup_retention_days'),
+            ]:
+                connection.execute('INSERT OR REPLACE INTO whm_settings VALUES(?,?,?)', (dst, json.dumps(current[src]), ts))
+            _audit(connection, user['id'], 'whm.tweak_settings_updated', f'changed={len(updated_keys)}', ts)
+
+        # Apply live PHP-FPM ini limits on Linux servers
+        if os.name != 'nt' and get_runtime().is_live:
+            try:
+                ini_dir = Path('/etc/php.d')
+                if ini_dir.is_dir():
+                    ini_content = (
+                        f"upload_max_filesize = {current['php_max_upload_mb']}M\n"
+                        f"post_max_size = {current['php_max_post_mb']}M\n"
+                        f"max_execution_time = {current['php_max_execution_time']}\n"
+                        f"memory_limit = {current['php_memory_limit_mb']}M\n"
+                        f"expose_php = {'Off' if current['hide_php_header'] else 'On'}\n"
+                    )
+                    (ini_dir / '99-vpanel-uploads.ini').write_text(ini_content, encoding='utf-8')
+                    subprocess.run(['systemctl', 'reload', 'php-fpm'], check=False, capture_output=True, timeout=8)
+            except OSError:
+                pass
+        return {'ok': True, 'settings': current, 'changed': updated_keys}
+
     return router
